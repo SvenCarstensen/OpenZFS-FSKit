@@ -1,0 +1,87 @@
+OpenZFS FSKit pour les Mac à puce Apple · macOS 27 ou version ultérieure
+
+Installation
+
+1. Sauvegardez vos données importantes sur un support distinct. Si un
+   volume FSKit est déjà monté, éjectez-le normalement et attendez la fin
+   de l’exportation du pool.
+2. Ouvrez « OpenZFS Installer.app » depuis l’image disque ou l’archive
+   décompressée. Vous pouvez
+   installer l’app seule ou y ajouter les outils en ligne de commande.
+   Ces outils sont nécessaires pour les étapes dans Terminal.
+3. Ouvrez l’app « OpenZFS FSKit » installée. Cliquez sur « File System
+   Extension Settings… », puis activez « OpenZFS Filesystem Extension ».
+   L’option se trouve aussi dans Réglages Système → Général → Ouverture
+   et extensions, dans la catégorie Extensions de système de fichiers.
+4. Ouvrez une nouvelle fenêtre de Terminal. Si vous avez choisi de mettre
+   à jour PATH, vous pouvez saisir zfs-fskit. Le chemin complet fonctionne
+   aussi sans cette option.
+
+    ~/.local/bin/zfs-fskit --help
+
+Transférer et monter un pool existant
+
+Terminez l’exportation du pool sur le Mac d’origine avant de brancher les
+quatre SSD au Mac de destination. Si macOS propose de les initialiser,
+cliquez sur « Ignorer ». Copiez votre fichier privé pool.json du Mac
+d’origine vers votre compte sur le Mac de destination, par exemple dans
+Téléchargements. Si le pool était enregistré, le fichier se trouve sur le
+Mac d’origine dans
+~/Library/Application Support/OpenZFS-FSKit/TerraMas/pool.json.
+
+    ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
+
+La commande vérifie le GUID du pool et la taille des partitions en lecture
+seule, puis crée un nouvel enregistrement privé. À défaut de fichier
+pool.json, utilisez les quatre UUID de partition GPT dans l’ordre d’origine
+des emplacements.
+
+    ~/.local/bin/zfs-fskit register TerraMas UUID1 UUID2 UUID3 UUID4
+
+Remplacez TerraMas par le nom de votre pool dans les exemples. Une fois
+le pool enregistré sur ce Mac, affichez les instructions de montage.
+
+    ~/.local/bin/zfs-fskit mount-instructions TerraMas
+
+1. Vérifiez le pool avec ~/.local/bin/zfs-fskit zpool status TerraMas.
+2. Dans la même fenêtre de Terminal, exécutez la commande sudo affichée
+   avec serve. Autorisez-la si macOS demande une authentification
+   administrateur. Laissez cette fenêtre ouverte.
+3. Attendez « Serving zfs://localhost/TerraMas ». Exécutez la commande
+   mount affichée dans une deuxième fenêtre de Terminal sans privilèges
+   élevés. Le volume apparaît dans la rubrique « Emplacements » du Finder.
+   S’il n’y figure pas, ouvrez le chemin de montage affiché avec
+   Commande-Maj-G. Pour un accès en lecture seule, utilisez serve-ro et
+   ajoutez ro à la fin de la commande mount.
+
+Éjecter et exporter
+
+Fermez les fichiers ouverts et éjectez le volume dans le Finder. Quand
+le volume est démonté, appuyez sur Ctrl-C dans la première fenêtre de
+Terminal et attendez l’arrêt du service du pool. Exécutez immédiatement
+echo $? pour vérifier le code de sortie. Débranchez le boîtier après
+avoir obtenu le code 0. Si le volume est encore monté ou si le service
+signale une erreur, laissez les SSD branchés.
+
+Limites
+
+Cette version expérimentale prend uniquement en charge les pools RAIDZ1
+de ce projet. Un pool physique nécessite quatre SSD compatibles dans le
+boîtier TerraMaster pris en charge.
+S’il manque un membre, l’outil d’accès direct aux disques accepte seulement
+status et serve-ro. Le remplacement d’un SSD physique n’est pas encore
+disponible. RAIDZ1 ne dispense pas de faire des sauvegardes. Les raccourcis
+zpool et zfs acceptent les commandes indiquées par zfs-fskit --help.
+Si le pool est monté, status indique le point de montage sans vérifier
+l’état du pool. Scrub et les instantanés du jeu de données racine exigent
+le démontage du volume et l’arrêt du service du pool.
+Une commande déjà présente plus tôt dans PATH est prioritaire si vous
+la lancez par son nom.
+
+Version de développement (Development)
+Les trois profils de provisionnement Apple Development intégrés doivent
+autoriser le Mac de destination (app, extension de système de fichiers
+et service du pool).
+
+Les licences se trouvent dans Contents/Resources/Licenses, dans le paquet
+de l’app.

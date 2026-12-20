@@ -86,6 +86,34 @@ creation returned `EROFS`, and the SHA-256 digests of all four files
 were unchanged.
 The read-only mount also rejected writes with a writable pool service.
 
+## Physical RAIDZ1 and Finder
+
+A separate signed development run used four physical 2 TB USB SSDs with
+one ZFS partition per drive, 4 KiB alignment and a single RAIDZ1 vdev.
+It wrote and read 33,554,449 bytes through FSKit. After export and a
+read-only reimport the payload matched and a write returned `EROFS`.
+A subsequent writable import removed the test file. The scrub completed
+without repairs, with all four devices online and zero read, write or
+checksum errors. Finder reported one mounted pool with about 5.67 TB
+available. Its Locations entry and eject control were verified separately
+in the Finder sidebar. This test did not interrupt power, replace a
+physical member or exercise reconnection after a reboot.
+
+Run `make check-fskit-installer` for the separate Swift and packaging
+checks. They use mock inventories and a disposable home directory.
+The activator tests mock Finder's volume list, including duplicate entries,
+conflicts, failed lookups, and a mount change during registration.
+
+The arm64 installer was also signed with Developer ID through Xcode.
+The host, extension and service profiles authorized all devices. The
+installer and nested host both passed ticket validation and Gatekeeper
+after a ZIP round trip. A separate local harness ran the installation
+transaction twice with the signed payload in a temporary home. It verified
+all seven command links, a single PATH entry and the installed signatures.
+The harness simulated an idle system. The actual installer preflight on
+the active system correctly blocked replacement in all four languages.
+These checks do not cover installation and activation on a second Mac.
+
 ## Optional signed mount test
 
 Launch only the installed signed app and enable its extension using the
@@ -116,8 +144,8 @@ deleting the test directory.
 
 The callback tests invoke FSKit directly. The in-process volume test
 supplies the task options and mutable buffer. The signed mount checks
-cover macOS mount and file APIs with disposable files. Physical SSDs,
-independent OpenZFS compatibility, and production safety remain unverified.
+cover macOS mount and file APIs with disposable files. Independent
+OpenZFS compatibility and production safety remain unverified.
 Direct writes require all four members. Three-member imports allow
 read-only access. The destructive failure and replacement tests cover
 file vdevs only.

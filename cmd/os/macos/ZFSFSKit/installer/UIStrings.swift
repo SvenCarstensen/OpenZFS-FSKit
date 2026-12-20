@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: CDDL-1.0
+
+enum UIString {
+    case windowTitle
+    case assistant
+    case language
+    case welcome
+    case requirements
+    case components
+    case review
+    case installation
+    case complete
+    case currentStep
+    case completedStep
+    case pendingStep
+    case heroTitle
+    case heroDetail
+    case finderFeature
+    case finderFeatureDetail
+    case terminalFeature
+    case terminalFeatureDetail
+    case experimental
+    case backupAndFormatting
+    case requirementsIntro
+    case hardware
+    case hardwareDetail
+    case backup
+    case backupDetail
+    case requirementsPassed
+    case requirementsPassedDetail
+    case chooseComponents
+    case chooseComponentsDetail
+    case appDetail
+    case required
+    case tools
+    case toolsDetail
+    case path
+    case pathDetail
+    case ready
+    case readyDetail
+    case appAndExtension
+    case pathChange
+    case installing
+    case installingDetail
+    case installPreparing
+    case installProgress
+    case installInterrupted
+    case installInterruptedDetail
+    case installed
+    case installedDetail
+    case enableExtension
+    case enableExtensionDetail
+    case showApp
+    case showTools
+    case goBack
+    case done
+    case next
+    case retry
+    case install
+    case openApp
+    case cannotOpen
+    case cannotOpenDetail
+    case checkingPackage
+    case error
+    case copyDetails
+    case copiedDetails
+    case note
+    case notes
+    case checkPassed
+    case checkUsage
+    case ok
+
+    func text(_ language: InstallLanguage) -> String {
+        let translations = translations
+        switch language {
+        case .en: return translations.en
+        case .de: return translations.de
+        case .fr: return translations.fr
+        case .es: return translations.es
+        }
+    }
+
+    private var translations: (en: String, de: String, fr: String, es: String) {
+        switch self {
+        case .windowTitle:
+            (
+                "Install OpenZFS FSKit",
+                "OpenZFS FSKit installieren",
+                "Installer OpenZFS FSKit",
+                "Instalar OpenZFS FSKit"
+            )
+        case .assistant:
+            (
+                "Setup assistant",
+                "Installationsassistent",
+                "Assistant d’installation",
+                "Instalador"
+            )
+        case .language:
+            (
+                "Language",
+                "Sprache",
+                "Langue",
+                "Idioma"
+            )
+        case .welcome:
+            (
+                "Welcome",
+                "Willkommen",
+                "Bienvenue",
+                "Bienvenida"
+            )
+        case .requirements:
+            (
+                "Requirements",
+                "Voraussetzungen",
+                "Prérequis",
+                "Requisitos"
+            )
+        case .components:
+            (
+                "Components",
+                "Komponenten",
+                "Composants",
+                "Componentes"
+            )
+        case .review:
+            (
+                "Summary",
+                "Übersicht",
+                "Récapitulatif",
+                "Resumen"
+            )
+        case .installation:
+            (
+                "Installation",
+                "Installation",
+                "Installation",
+                "Instalación"
+            )
+        case .complete:
+            (
+                "Finish",
+                "Abschluss",
+                "Fin",
+                "Finalización"
+            )
+        case .currentStep:
+            (
+                "Current step",
+                "Aktueller Schritt",
+                "Étape actuelle",
+                "Paso actual"
+            )
+        case .completedStep:
+            (
+                "Completed",
+                "Abgeschlossen",
+                "Terminée",
+                "Completado"
+            )
+        case .pendingStep:
+            (
+                "Upcoming",
+                "Ausstehend",
+                "À venir",
+                "Pendiente"
+            )
+        case .heroTitle:
+            (
+                "ZFS pools\nin Finder",
+                "ZFS-Pools\nim Finder",
+                "Pools ZFS\ndans le Finder",
+                "Pools ZFS\nen Finder"
+            )
+        case .heroDetail:
+            (
+                "Install OpenZFS FSKit and optional Terminal tools.",
+                "Installiere OpenZFS FSKit und auf Wunsch die Werkzeuge fürs Terminal.",
+                "Installez OpenZFS FSKit et, si vous le souhaitez, les outils pour le Terminal.",
+                "Instala OpenZFS FSKit y, si lo deseas, las herramientas para Terminal."
+            )
+        case .finderFeature:
+            (
+                "Work in Finder",
+                "Im Finder arbeiten",
+                "Dans le Finder",
+                "Trabaja en Finder"
+            )
+        case .finderFeatureDetail:
+            (
+                "Show pools as volumes under “Locations”.",
+                "Pools als Volumes unter „Orte“ anzeigen.",
+                "Affichez les pools comme volumes sous « Emplacements ».",
+                "Muestra los pools como volúmenes en «Ubicaciones»."
+            )
+        case .terminalFeature:
+            (
+                "Use Terminal",
+                "Im Terminal arbeiten",
+                "Dans le Terminal",
+                "Usa Terminal"
+            )
+        case .terminalFeatureDetail:
+            (
+                "Manage pools, drives and files with commands.",
+                "Befehle für Pools, Laufwerke und Dateien nutzen.",
+                "Gérez les pools, les disques et les fichiers en ligne de commande.",
+                "Gestiona pools, discos y archivos mediante comandos."
+            )
+        case .experimental:
+            (
+                "Experimental software",
+                "Experimentelle Software",
+                "Logiciel expérimental",
+                "Software experimental"
+            )
+        case .backupAndFormatting:
+            (
+                "Back up your data to an external drive first. The installer does not format drives.",
+                "Sichere deine Daten vorab auf einem externen Laufwerk. Der Installer formatiert keine Laufwerke.",
+                "Sauvegardez d’abord vos données sur un disque externe. Le programme d’installation ne formate aucun disque.",
+                "Guarda antes una copia de tus datos en un disco externo. El instalador no formatea unidades."
+            )
+        case .requirementsIntro:
+            (
+                "The assistant checks whether this installation package can be used on your Mac.",
+                "Der Assistent prüft, ob dieses Installationspaket auf deinem Mac verwendet werden kann.",
+                "L’assistant vérifie si ce programme d’installation est compatible avec votre Mac.",
+                "El asistente comprueba si el paquete se puede instalar en tu Mac."
+            )
+        case .hardware:
+            (
+                "Apple silicon and macOS 27 or later",
+                "Apple-Chip und macOS 27 oder neuer",
+                "Puce Apple et macOS 27 ou ultérieur",
+                "Chip de Apple y macOS 27 o posterior"
+            )
+        case .hardwareDetail:
+            (
+                "For the app and its FSKit file system extension.",
+                "Für die App und ihre FSKit-Dateisystemerweiterung.",
+                "Pour l’app et son extension de système de fichiers FSKit.",
+                "Para la app y su extensión del sistema de archivos FSKit."
+            )
+        case .backup:
+            (
+                "External backup",
+                "Externes Backup",
+                "Sauvegarde externe",
+                "Copia de seguridad externa"
+            )
+        case .backupDetail:
+            (
+                "Keep a copy of important data on a separate drive before use.",
+                "Bewahre vor der Nutzung eine Kopie wichtiger Daten auf einem separaten Datenträger auf.",
+                "Conservez une copie des données importantes sur un disque distinct avant utilisation.",
+                "Guarda una copia de los datos importantes en otra unidad antes de usarlo."
+            )
+        case .requirementsPassed:
+            (
+                "Requirements checked",
+                "Voraussetzungen geprüft",
+                "Prérequis vérifiés",
+                "Requisitos comprobados"
+            )
+        case .requirementsPassedDetail:
+            (
+                "You can now select the components to install.",
+                "Du kannst die Komponenten für diese Installation auswählen.",
+                "Vous pouvez maintenant choisir les composants à installer.",
+                "Ya puedes elegir los componentes que quieres instalar."
+            )
+        case .chooseComponents:
+            (
+                "Choose components",
+                "Komponenten auswählen",
+                "Choisir les composants",
+                "Elige los componentes"
+            )
+        case .chooseComponentsDetail:
+            (
+                "Install Finder integration and choose which Terminal features you need.",
+                "Installiere die Finder-Integration und entscheide, welche Terminal-Funktionen du dazu benötigst.",
+                "Installez l’intégration au Finder et choisissez les fonctionnalités dont vous avez besoin dans le Terminal.",
+                "Instala la integración con Finder y elige las funciones que necesitas en Terminal."
+            )
+        case .appDetail:
+            (
+                "App with a file system extension for macOS.",
+                "App mit Dateisystemerweiterung für macOS.",
+                "App avec extension de système de fichiers pour macOS.",
+                "App con extensión del sistema de archivos para macOS."
+            )
+        case .required:
+            (
+                "Required",
+                "Erforderlich",
+                "Obligatoire",
+                "Obligatorio"
+            )
+        case .tools:
+            (
+                "Command-line tools",
+                "Kommandozeilenwerkzeuge",
+                "Outils en ligne de commande",
+                "Herramientas de línea de comandos"
+            )
+        case .toolsDetail:
+            (
+                "Commands for pools, drives and files. If the names are available, limited versions of zfs and zpool are included.",
+                "Befehle für Pools, Laufwerke und Dateien. Wenn die Namen frei sind, stehen auch eingeschränkte Varianten von zfs und zpool bereit.",
+                "Commandes pour les pools, les disques et les fichiers. Si les noms sont disponibles, des variantes de zfs et zpool aux fonctions limitées sont incluses.",
+                "Comandos para pools, discos y archivos. Si los nombres están disponibles, se incluyen variantes de zfs y zpool con funciones limitadas."
+            )
+        case .path:
+            (
+                "Run commands directly in Terminal",
+                "Befehle direkt im Terminal aufrufen",
+                "Exécuter les commandes directement dans le Terminal",
+                "Ejecutar comandos directamente en Terminal"
+            )
+        case .pathDetail:
+            (
+                "Adds the tools folder to the PATH in ~/.zprofile. Open a new Terminal window afterward.",
+                "Ergänzt den Werkzeugordner in ~/.zprofile. Öffne danach ein neues Terminalfenster.",
+                "Ajoute le dossier des outils au PATH dans ~/.zprofile. Ouvrez ensuite une nouvelle fenêtre du Terminal.",
+                "Añade la carpeta de herramientas al PATH en ~/.zprofile. Abre después una ventana nueva de Terminal."
+            )
+        case .ready:
+            (
+                "Ready to install",
+                "Bereit zur Installation",
+                "Prêt à installer",
+                "Todo listo para instalar"
+            )
+        case .readyDetail:
+            (
+                "Review your selection, then click Install.",
+                "Prüfe deine Auswahl. Mit „Installieren“ startet der Assistent.",
+                "Vérifiez votre sélection, puis cliquez sur « Installer ».",
+                "Revisa tu selección y pulsa «Instalar»."
+            )
+        case .appAndExtension:
+            (
+                "App and file system extension",
+                "App und Dateisystemerweiterung",
+                "App et extension de système de fichiers",
+                "App y extensión del sistema de archivos"
+            )
+        case .pathChange:
+            (
+                "Update Terminal PATH",
+                "Terminal-Pfad ergänzen",
+                "Mettre à jour le PATH du Terminal",
+                "Actualizar el PATH de Terminal"
+            )
+        case .installing:
+            (
+                "Installing OpenZFS FSKit",
+                "OpenZFS FSKit wird installiert",
+                "Installation d’OpenZFS FSKit",
+                "Instalando OpenZFS FSKit"
+            )
+        case .installingDetail:
+            (
+                "This window stays open until installation is complete.",
+                "Das Fenster bleibt bis zum Abschluss der Installation geöffnet.",
+                "Cette fenêtre reste ouverte jusqu’à la fin de l’installation.",
+                "Esta ventana permanecerá abierta hasta que termine la instalación."
+            )
+        case .installPreparing:
+            (
+                "Preparing installation…",
+                "Installation wird vorbereitet …",
+                "Préparation de l’installation…",
+                "Preparando la instalación…"
+            )
+        case .installProgress:
+            (
+                "Installation progress",
+                "Installationsfortschritt",
+                "Progression de l’installation",
+                "Progreso de la instalación"
+            )
+        case .installInterrupted:
+            (
+                "Installation interrupted",
+                "Installation unterbrochen",
+                "Installation interrompue",
+                "Instalación interrumpida"
+            )
+        case .installInterruptedDetail:
+            (
+                "Go back to the summary to try the installation again.",
+                "Gehe zurück zur Übersicht, um die Installation erneut zu starten.",
+                "Revenez au récapitulatif pour réessayer l’installation.",
+                "Vuelve al resumen para intentar la instalación de nuevo."
+            )
+        case .installed:
+            (
+                "Installation complete",
+                "Installation abgeschlossen",
+                "Installation terminée",
+                "Instalación completada"
+            )
+        case .installedDetail:
+            (
+                "Open OpenZFS FSKit to enable the file system extension.",
+                "Öffne OpenZFS FSKit, um die Dateisystemerweiterung zu aktivieren.",
+                "Ouvrez OpenZFS FSKit pour activer l’extension de système de fichiers.",
+                "Abre OpenZFS FSKit para activar la extensión del sistema de archivos."
+            )
+        case .enableExtension:
+            (
+                "Enable the file system extension",
+                "Dateisystemerweiterung aktivieren",
+                "Activer l’extension de système de fichiers",
+                "Activar la extensión del sistema de archivos"
+            )
+        case .enableExtensionDetail:
+            (
+                "In OpenZFS FSKit, choose “File System Extension Settings…”. Then enable “OpenZFS Filesystem Extension” in System Settings.",
+                "Wähle in OpenZFS FSKit „File System Extension Settings…“. Aktiviere anschließend „OpenZFS Filesystem Extension“ in den Systemeinstellungen.",
+                "Dans OpenZFS FSKit, choisissez « File System Extension Settings… ». Activez ensuite « OpenZFS Filesystem Extension » dans Réglages Système.",
+                "En OpenZFS FSKit, elige «File System Extension Settings…». Después activa «OpenZFS Filesystem Extension» en Ajustes del Sistema."
+            )
+        case .showApp:
+            (
+                "Show app in Finder",
+                "App im Finder zeigen",
+                "Afficher l’app dans le Finder",
+                "Mostrar la app en Finder"
+            )
+        case .showTools:
+            (
+                "Show tools folder",
+                "Werkzeugordner zeigen",
+                "Afficher les outils",
+                "Mostrar carpeta de herramientas"
+            )
+        case .goBack:
+            (
+                "Back",
+                "Zurück",
+                "Retour",
+                "Atrás"
+            )
+        case .done:
+            (
+                "Done",
+                "Fertig",
+                "Terminé",
+                "Listo"
+            )
+        case .next:
+            (
+                "Continue",
+                "Weiter",
+                "Continuer",
+                "Continuar"
+            )
+        case .retry:
+            (
+                "Check again",
+                "Erneut prüfen",
+                "Vérifier à nouveau",
+                "Volver a comprobar"
+            )
+        case .install:
+            (
+                "Install",
+                "Installieren",
+                "Installer",
+                "Instalar"
+            )
+        case .openApp:
+            (
+                "Open OpenZFS FSKit",
+                "OpenZFS FSKit öffnen",
+                "Ouvrir OpenZFS FSKit",
+                "Abrir OpenZFS FSKit"
+            )
+        case .cannotOpen:
+            (
+                "Could not open OpenZFS FSKit",
+                "OpenZFS FSKit konnte nicht geöffnet werden",
+                "Impossible d’ouvrir OpenZFS FSKit",
+                "No se pudo abrir OpenZFS FSKit"
+            )
+        case .cannotOpenDetail:
+            (
+                "Find the installed app in Finder and open it from there.",
+                "Zeige die installierte App im Finder und öffne sie von dort.",
+                "Recherchez l’app installée dans le Finder et ouvrez-la depuis celui-ci.",
+                "Localiza la app instalada en Finder y ábrela desde allí."
+            )
+        case .checkingPackage:
+            (
+                "Checking the installation package…",
+                "Installationspaket wird geprüft …",
+                "Vérification du programme d’installation…",
+                "Comprobando el paquete de instalación…"
+            )
+        case .error:
+            (
+                "A problem occurred",
+                "Ein Problem ist aufgetreten",
+                "Un problème est survenu",
+                "Se ha producido un problema"
+            )
+        case .copyDetails:
+            (
+                "Copy details",
+                "Details kopieren",
+                "Copier les détails",
+                "Copiar los detalles"
+            )
+        case .copiedDetails:
+            (
+                "Details copied",
+                "Details kopiert",
+                "Détails copiés",
+                "Detalles copiados"
+            )
+        case .note:
+            (
+                "Note",
+                "Hinweis",
+                "Remarque",
+                "Nota"
+            )
+        case .notes:
+            (
+                "Notes",
+                "Hinweise",
+                "Remarques",
+                "Notas"
+            )
+        case .checkPassed:
+            (
+                "Installation checks passed.",
+                "Installationsprüfung erfolgreich.",
+                "Vérifications d’installation réussies.",
+                "Comprobaciones de instalación superadas."
+            )
+        case .checkUsage:
+            (
+                "Usage: OpenZFSInstaller --check [--language de|en|fr|es]",
+                "Aufruf: OpenZFSInstaller --check [--language de|en|fr|es]",
+                "Utilisation : OpenZFSInstaller --check [--language de|en|fr|es]",
+                "Uso: OpenZFSInstaller --check [--language de|en|fr|es]"
+            )
+        case .ok:
+            (
+                "OK",
+                "OK",
+                "OK",
+                "Aceptar"
+            )
+        }
+    }
+}
+
+extension InstallLanguage {
+    var endonym: String {
+        switch self {
+        case .de: "Deutsch"
+        case .en: "English"
+        case .fr: "Français"
+        case .es: "Español"
+        }
+    }
+}

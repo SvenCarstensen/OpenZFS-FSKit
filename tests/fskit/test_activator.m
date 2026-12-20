@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: CDDL-1.0
 
+#import <CoreServices/CoreServices.h>
 #import <FSKit/FSKit.h>
 #include <assert.h>
 #include <errno.h>
@@ -24,6 +25,12 @@ static unsigned unmount_requests;
 static int external_probe_error;
 static unsigned external_probes;
 static bool external_read_only;
+static NSArray<NSDictionary *> *finder_entries;
+static unsigned finder_list_requests;
+static unsigned finder_insert_requests;
+static bool finder_list_available = true;
+static bool finder_list_changed;
+static bool finder_insert_fails;
 
 static int
 mock_getmntinfo(struct statfs **entries, int flags)
@@ -72,12 +79,83 @@ mock_probe_access(const char *pool, uint64_t *guid, bool *readOnly)
 	return (external_probe_error);
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static LSSharedFileListRef
+mock_list_create(CFAllocatorRef allocator, CFStringRef type, CFTypeRef options)
+{
+	assert(allocator == NULL && options == NULL && type == kLSSharedFileListFavoriteVolumes);
+	finder_list_requests++;
+	return (finder_list_available ? (LSSharedFileListRef)CFRetain(CFSTR("test list")) : NULL);
+}
+
+static CFArrayRef
+mock_list_snapshot(LSSharedFileListRef list, UInt32 *seed)
+{
+	assert(list != NULL);
+	*seed = 1;
+	return (finder_entries != nil ? (CFArrayRef)CFBridgingRetain(finder_entries) : NULL);
+}
+
+static UInt32
+mock_list_seed(LSSharedFileListRef list)
+{
+	assert(list != NULL);
+	return (finder_list_changed ? 2 : 1);
+}
+
+static CFStringRef
+mock_item_name(LSSharedFileListItemRef item)
+{
+	NSDictionary *entry = (__bridge NSDictionary *)item;
+	return ((CFStringRef)CFBridgingRetain(entry[@"name"]));
+}
+
+static CFURLRef
+mock_item_url(LSSharedFileListItemRef item, LSSharedFileListResolutionFlags flags, CFErrorRef *error)
+{
+	assert(flags == (kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes));
+	assert(error == NULL);
+	NSDictionary *entry = (__bridge NSDictionary *)item;
+	return ((CFURLRef)CFBridgingRetain(entry[@"url"]));
+}
+
+static LSSharedFileListItemRef
+mock_list_insert(LSSharedFileListRef list, LSSharedFileListItemRef after, CFStringRef name,
+    IconRef icon, CFURLRef url, CFDictionaryRef properties, CFArrayRef clear)
+{
+	assert(list != NULL && after == kLSSharedFileListItemLast);
+	assert(icon == NULL && properties == NULL && clear == NULL);
+	assert(CFEqual(name, CFSTR("Pool")));
+	NSURL *target = (__bridge NSURL *)url;
+	assert(strcmp(target.fileSystemRepresentation, fixture_path) == 0 && target.hasDirectoryPath);
+	finder_insert_requests++;
+	if (finder_insert_fails)
+		return (NULL);
+	NSDictionary *entry = @{@"name": (__bridge NSString *)name, @"url": target};
+	finder_entries = [finder_entries arrayByAddingObject:entry];
+	return ((LSSharedFileListItemRef)CFBridgingRetain(entry));
+}
+#pragma clang diagnostic pop
+
 #define ZFS_FSKIT_ACTIVATOR_TESTING
 #define getmntinfo_r_np(entries, flags) mock_getmntinfo(entries, flags)
 #define statfs(path, entry) mock_statfs(path, entry)
 #define unmount(path, flags) mock_unmount(path, flags)
 #define zfs_fskit_remote_probe_access(pool, guid, ro) mock_probe_access(pool, guid, ro)
+#define LSSharedFileListCreate mock_list_create
+#define LSSharedFileListCopySnapshot mock_list_snapshot
+#define LSSharedFileListGetSeedValue mock_list_seed
+#define LSSharedFileListItemCopyDisplayName mock_item_name
+#define LSSharedFileListItemCopyResolvedURL mock_item_url
+#define LSSharedFileListInsertItemURL mock_list_insert
 #include "ZFSFSKitActivator.m"
+#undef LSSharedFileListInsertItemURL
+#undef LSSharedFileListItemCopyResolvedURL
+#undef LSSharedFileListItemCopyDisplayName
+#undef LSSharedFileListGetSeedValue
+#undef LSSharedFileListCopySnapshot
+#undef LSSharedFileListCreate
 #undef zfs_fskit_remote_probe_access
 #undef unmount
 #undef statfs
@@ -341,13 +419,18 @@ check_mount_lifecycle(void)
 
 	TestHost *host = [[TestHost alloc] init];
 	NSURL *url = [NSURL fileURLWithPath:@(fixture_path)];
-	mount_present = true;
 	[host setValue:@"Pool" forKey:@"pool"];
 	[host setState:HostMounting status:@""];
 	assert([host applicationShouldTerminate:(id)host] == NSTerminateCancel);
 	assert(host.stopRequests == 0);
 	[host mountCompleted:url error:nil];
+	assert(![[host valueForKey:@"hasMountID"] boolValue] && finder_list_requests == 0);
+	mount_present = true;
+	[host refreshMount:nil];
 	assert([[host valueForKey:@"hasMountID"] boolValue]);
+	assert(finder_list_requests == 1 && finder_insert_requests == 1);
+	[host refreshMount:nil];
+	assert(finder_list_requests == 1);
 	assert(host.stopRequests == 0);
 	unmount_error = EBUSY;
 	[host unmount:nil];
@@ -366,6 +449,16 @@ check_mount_lifecycle(void)
 	[host setState:HostMounting status:@""];
 	[host mountCompleted:nil error:[NSError errorWithDomain:NSPOSIXErrorDomain code:EPERM userInfo:nil]];
 	assert(host.stopRequests == 2);
+	assert(finder_list_requests == 1);
+
+	[host setValue:@"Pool" forKey:@"pool"];
+	[host setValue:@YES forKey:@"externalSession"];
+	[host setState:HostMounting status:@""];
+	mount_present = true;
+	[host mountCompleted:url error:[NSError errorWithDomain:NSPOSIXErrorDomain code:EPERM userInfo:nil]];
+	assert([[host valueForKey:@"hasMountID"] boolValue] && finder_list_requests == 1);
+	mount_present = false;
+	[host refreshMount:nil];
 
 	/* Confirmed mounts, rejected mounts and external unmounts only change
 	 * host state when the service belongs to somebody else. */
@@ -450,6 +543,75 @@ check_unmount_fallback(void)
 	assert(host.diskutilRequests == 3 && !mount_present);
 }
 
+static void
+check_mount_cli_output(NSURL *url, NSString *pool)
+{
+	int output[2];
+	assert(fflush(stdout) == 0 && pipe(output) == 0);
+	int saved = dup(STDOUT_FILENO);
+	assert(saved >= 0 && dup2(output[1], STDOUT_FILENO) == STDOUT_FILENO);
+	assert(close(output[1]) == 0);
+	assert(complete_mount_cli(url, nil, pool) == 0);
+	assert(fflush(stdout) == 0 && dup2(saved, STDOUT_FILENO) == STDOUT_FILENO);
+	assert(close(saved) == 0);
+	char bytes[sizeof (fixture_path) + 1] = {0};
+	assert(read(output[0], bytes, sizeof (bytes)) == sizeof (fixture_path));
+	assert(close(output[0]) == 0);
+	assert(strcmp(bytes, [@(fixture_path) stringByAppendingString:@"\n"].UTF8String) == 0);
+}
+
+static void
+check_finder_locations(void)
+{
+	NSURL *url = [NSURL fileURLWithPath:@(fixture_path) isDirectory:YES];
+	finder_list_requests = 0;
+	finder_insert_requests = 0;
+	finder_entries = @[];
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_list_requests == 0);
+	mount_present = true;
+	check_mount_cli_output(url, @"Other");
+	assert(finder_list_requests == 0);
+
+	/* An unresolved volume with another name does not prevent an insertion. */
+	finder_entries = @[@{@"name": @"Unrelated"}];
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_insert_requests == 1 && finder_entries.count == 2);
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_insert_requests == 1);
+
+	/* Preserve an item at the same path even when Finder uses another label. */
+	finder_entries = @[@{@"name": @"Existing label", @"url": url}];
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_insert_requests == 1);
+	finder_entries = @[@{@"name": @"POOL"}];
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_insert_requests == 1);
+
+	finder_entries = @[];
+	struct statfs replaced = fixture_mount;
+	replaced.f_fsid.val[1]++;
+	next_statfs = &replaced;
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_insert_requests == 1);
+	finder_list_changed = true;
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_insert_requests == 1);
+	finder_list_changed = false;
+
+	finder_entries = nil;
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_insert_requests == 1);
+	finder_entries = @[];
+	finder_list_available = false;
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_insert_requests == 1);
+	finder_list_available = true;
+	finder_insert_fails = true;
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_insert_requests == 2 && finder_entries.count == 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -461,9 +623,11 @@ main(int argc, char **argv)
 		check_images(argv[1]);
 		check_helper();
 		check_external_service(argv[1]);
+		finder_entries = @[];
 		check_mount_lifecycle();
 		check_unmount_fallback();
-		puts("FSKit activator validation and mocked mount lifecycle passed");
+		check_finder_locations();
+		puts("FSKit activator validation, mocked mount lifecycle and Finder locations passed");
 		return (0);
 	}
 }

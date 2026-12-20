@@ -1,0 +1,84 @@
+OpenZFS FSKit para Mac con chip de Apple · macOS 27 o posterior
+
+Instalación
+
+1. Guarda una copia de seguridad de los datos importantes en otra unidad.
+   Si ya hay un volumen FSKit montado, expúlsalo normalmente y espera a
+   que termine la exportación del pool.
+2. Abre «OpenZFS Installer.app» desde la imagen de disco o el archivo
+   descomprimido. Puedes instalar
+   solo la app o añadir las herramientas de línea de comandos. Los pasos
+   en Terminal requieren esas herramientas.
+3. Abre la app «OpenZFS FSKit» instalada. Elige «File System Extension
+   Settings…» y activa «OpenZFS Filesystem Extension». También puedes
+   encontrarla en Ajustes del Sistema → General → Ítems de inicio y
+   extensiones, en la categoría de extensiones del sistema de archivos.
+4. Abre una ventana nueva de Terminal. Si elegiste actualizar PATH, basta
+   con escribir zfs-fskit. La ruta completa también funciona sin esa opción.
+
+    ~/.local/bin/zfs-fskit --help
+
+Trasladar y montar un pool existente
+
+Completa la exportación del pool en el Mac de origen antes de conectar los
+cuatro SSD al Mac de destino. Si macOS te pide inicializarlos, elige
+«Ignorar». Copia tu archivo privado pool.json del Mac de origen a tu cuenta
+en el Mac de destino, por ejemplo, a la carpeta Descargas. Si el pool
+estaba registrado, encontrarás el archivo en el Mac de origen en
+~/Library/Application Support/OpenZFS-FSKit/TerraMas/pool.json.
+
+    ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
+
+El comando comprueba el GUID del pool y los tamaños de las particiones en
+modo de solo lectura y crea un registro privado nuevo. Si no tienes
+pool.json, usa los cuatro UUID de partición GPT en el orden original de
+las ranuras.
+
+    ~/.local/bin/zfs-fskit register TerraMas UUID1 UUID2 UUID3 UUID4
+
+Sustituye TerraMas por el nombre de tu pool en los ejemplos. Cuando el
+pool esté registrado en este Mac, muestra las instrucciones de montaje.
+
+    ~/.local/bin/zfs-fskit mount-instructions TerraMas
+
+1. Comprueba el pool con ~/.local/bin/zfs-fskit zpool status TerraMas.
+2. En la misma ventana de Terminal, ejecuta el comando sudo mostrado con
+   serve. Si macOS lo solicita, autorízalo como administrador. Deja
+   abierta la ventana.
+3. Espera a que aparezca «Serving zfs://localhost/TerraMas». Ejecuta el
+   comando mount mostrado en una segunda ventana de Terminal como usuario
+   normal. El volumen aparece bajo «Ubicaciones» en el Finder. Si no lo ves
+   ahí, abre la ruta de montaje indicada con Comando-Mayús-G.
+   Para acceder en modo de solo lectura, usa serve-ro y añade ro al final
+   del comando mount.
+
+Expulsar y exportar
+
+Cierra los archivos abiertos y expulsa el volumen en el Finder. Una vez
+desmontado el volumen, pulsa Ctrl-C en la primera ventana de Terminal y
+espera a que termine el servicio del pool. Ejecuta inmediatamente echo $?
+para comprobar el código de salida. Desconecta la carcasa solo si el
+código es 0. Si el volumen sigue montado o el servicio indica un error,
+deja conectados los SSD.
+
+Límites
+
+Esta versión experimental solo admite los pools RAIDZ1 de este proyecto.
+Un pool físico requiere cuatro SSD compatibles en la carcasa TerraMaster
+admitida. Si falta un
+miembro, la herramienta de acceso directo a los discos solo admite status
+y serve-ro. La sustitución de un SSD físico aún no está disponible. RAIDZ1
+no sustituye a las copias de seguridad. Los accesos directos zpool y zfs
+admiten los comandos de zfs-fskit --help. Si el pool está montado, status
+muestra el punto de montaje sin comprobar el estado del pool. Scrub y las
+instantáneas del conjunto de datos raíz requieren desmontar el volumen y
+detener el servicio del pool. Si ya hay otro
+comando antes en PATH, este tiene prioridad al invocarlo por su nombre.
+
+Versión de desarrollo (Development)
+Los tres perfiles de aprovisionamiento Apple Development integrados deben
+autorizar el Mac de destino (app, extensión del sistema de archivos y
+servicio del pool).
+
+Las licencias están en Contents/Resources/Licenses dentro del paquete de
+la app.

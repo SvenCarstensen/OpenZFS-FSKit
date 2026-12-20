@@ -1,0 +1,76 @@
+OpenZFS FSKit für Apple Silicon · macOS 27 oder neuer
+
+Installieren
+
+1. Sichere wichtige Daten auf einem unabhängigen Datenträger. Wirf ein
+   bereits eingehängtes FSKit-Volume regulär aus und warte auf den Export.
+2. Öffne „OpenZFS Installer.app“ aus dem Disk-Image oder dem entpackten
+   Archiv. Wähle die App allein oder
+   zusätzlich die Kommandozeilenwerkzeuge. Für die folgenden Schritte im
+   Terminal brauchst du diese Werkzeuge.
+3. Öffne die installierte App „OpenZFS FSKit“. Wähle „File System Extension
+   Settings…“ und aktiviere „OpenZFS Filesystem Extension“. Die Einstellung
+   findest du auch unter Systemeinstellungen → Allgemein → Anmeldeobjekte
+   & Erweiterungen → Nach Kategorie → Dateisystemerweiterungen.
+4. Öffne ein neues Terminal. Mit der optionalen PATH-Auswahl genügt
+   zfs-fskit. Der vollständige Pfad funktioniert auch ohne diese Auswahl.
+
+    ~/.local/bin/zfs-fskit --help
+
+Vorhandenen Pool übernehmen und einhängen
+
+Exportiere den Pool am bisherigen Mac vollständig, bevor du die vier SSDs
+mit dem Ziel-Mac verbindest. Falls macOS zum Initialisieren auffordert,
+wähle „Ignorieren“. Kopiere deine private pool.json vom bisherigen Mac
+zum Beispiel in den Ordner Downloads deines Benutzerkontos auf dem Ziel-Mac.
+Für einen registrierten Pool findest du sie am bisherigen Mac unter
+~/Library/Application Support/OpenZFS-FSKit/TerraMas/pool.json.
+
+    ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
+
+Der Befehl überprüft Pool-GUID und Partitionsgrößen lesend und legt eine
+neue private Registrierung an. Falls du keine pool.json hast, verwende
+stattdessen die vier GPT-Partitions-UUIDs in der bisherigen Slotreihenfolge.
+
+    ~/.local/bin/zfs-fskit register TerraMas UUID1 UUID2 UUID3 UUID4
+
+Ersetze TerraMas in den Beispielen durch deinen Poolnamen. Sobald der Pool
+auf diesem Mac registriert ist, rufe die Einhängeanleitung auf.
+
+    ~/.local/bin/zfs-fskit mount-instructions TerraMas
+
+1. Prüfe den Pool mit ~/.local/bin/zfs-fskit zpool status TerraMas.
+2. Führe im selben Terminal die ausgegebene sudo-Zeile mit serve aus.
+   Bestätige bei Bedarf die macOS-Adminabfrage. Lasse das Terminal offen.
+3. Warte auf „Serving zfs://localhost/TerraMas“. Führe die ausgegebene
+   Zeile mit mount in einem zweiten Terminal als normaler Benutzer aus.
+   Das Volume erscheint im Finder unter „Orte“. Falls es dort fehlt, öffne
+   den ausgegebenen Einhängepfad mit Cmd-Umschalt-G.
+   Für Lesezugriff verwende serve-ro und ergänze ro am Ende der mount-Zeile.
+
+Auswerfen und exportieren
+
+Schließe offene Dateien und wirf das Volume im Finder aus. Sobald es
+wirklich ausgehängt ist, drücke im ersten Terminal Ctrl-C und warte, bis
+sich der Pool-Dienst beendet. Prüfe direkt danach mit echo $? den
+Exitstatus. Trenne das Gehäuse erst nach Status 0. Bleibt das Volume
+aktiv oder meldet der Dienst einen Fehler, lasse die SSDs angeschlossen.
+
+Grenzen
+
+Diese experimentelle Version unterstützt nur RAIDZ1-Pools dieses Projekts.
+Ein physischer Pool braucht vier geeignete SSDs im unterstützten
+TerraMaster-Gehäuse. Bei einem
+fehlenden Mitglied unterstützt der direkte Broker nur status und serve-ro.
+Der Austausch einer ausgefallenen physischen SSD steht noch aus. RAIDZ1
+ersetzt kein Backup. Die Kurzbefehle zpool und zfs bieten den Umfang aus
+zfs-fskit --help. Bei eingehängten Pools zeigt status nur die Einhängung an.
+Für einen Scrub oder einen Snapshot des Wurzel-Datasets muss das Volume
+ausgehängt und der Pool-Dienst beendet sein. Ein ZFS-Befehl, der früher im
+PATH steht, hat beim Aufruf über seinen Namen Vorrang.
+
+Entwicklungsvariante (Development)
+Der Ziel-Mac muss in allen drei eingebetteten Apple-Development-Profilen
+berechtigt sein (App, Dateisystemerweiterung und Pool-Dienst).
+
+Lizenztexte findest du im App-Paket unter Contents/Resources/Licenses.

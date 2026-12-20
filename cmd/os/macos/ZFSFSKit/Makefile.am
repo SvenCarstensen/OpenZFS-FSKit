@@ -34,7 +34,7 @@ ZFSFSKitActivator_CPPFLAGS = -I$(srcdir)/%D% -DFSKIT_EXTENSION=1 $(fskit_group)
 ZFSFSKitActivator_CFLAGS = -Wall -Wextra -std=gnu99
 ZFSFSKitActivator_OBJCFLAGS = -fobjc-arc
 ZFSFSKitActivator_LDFLAGS = -framework Foundation -framework FSKit \
-	-framework AppKit -framework Security
+	-framework AppKit -framework Security -framework CoreServices
 
 fskit_activator_test_SOURCES = tests/fskit/test_activator.m $(fskit_client)
 fskit_activator_test_CFLAGS = $(ZFSFSKitActivator_CFLAGS)
@@ -181,14 +181,25 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/block_fixture.py tests/fskit/test_virtual_disks.py tests/fskit/test_signed_mount.py \
 	tests/fskit/test_package.sh tests/fskit/test_package_profiles.py \
 	tests/fskit/test_ssds.py tests/fskit/test_sized.py tests/fskit/SSDS.md \
-	%D%/packaging/README.md \
+	%D%/packaging/README.md scripts/fskit-installer.py \
+	%D%/installer/README.md %D%/installer/Installer.swift \
+	%D%/installer/InstallEngine.swift %D%/installer/EngineStrings.swift \
+	%D%/installer/UIStrings.swift %D%/installer/PoolIllustration.swift \
+	%D%/installer/artwork/Icons.swift %D%/installer/cli/TerraCLI.swift \
+	%D%/installer/Hinweise.txt %D%/installer/Readme.txt \
+	%D%/installer/Lisez-moi.txt %D%/installer/Leeme.txt \
+	tests/fskit/test_installer_cli.sh tests/fskit/test_installer_engine.sh \
+	tests/fskit/test_installer_engine.swift tests/fskit/test_installer.sh \
 	%D%/Info.plist %D%/ZFSFSKit.entitlements %D%/zfs-fskit-pool.entitlements
 
-.PHONY: fskit-lab check-fskit check-fskit-disks
+.PHONY: fskit-lab check-fskit check-fskit-disks check-fskit-installer
 fskit-lab: $(APPEX_PLIST) ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files zfs-fskit-disks $(check_PROGRAMS)
 
 check-fskit: fskit-lab
 	$(SHELL) $(srcdir)/tests/fskit/run.sh
+
+check-fskit-installer:
+	$(SHELL) $(srcdir)/tests/fskit/test_installer.sh
 
 # Separate opt-in because this attaches temporary, unmounted disk images.
 check-fskit-disks: fskit-lab

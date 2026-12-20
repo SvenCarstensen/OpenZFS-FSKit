@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: CDDL-1.0
 
 #import <AppKit/AppKit.h>
+#import <CoreServices/CoreServices.h>
 #import <FSKit/FSKit.h>
 #import <Security/SecTask.h>
 #include <errno.h>
@@ -317,6 +318,53 @@ matches_mount_point(NSURL *url, const struct statfs *expected)
 	    strcmp(expected->f_fstypename, current.f_fstypename) == 0);
 }
 
+/* Finder shows entries in the mounted volumes list under Locations. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static void
+add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
+{
+	if (!valid_pool(pool))
+		return;
+	LSSharedFileListRef list = LSSharedFileListCreate(NULL,
+	    kLSSharedFileListFavoriteVolumes, NULL);
+	if (list == NULL)
+		return;
+	UInt32 seed;
+	CFArrayRef snapshot = LSSharedFileListCopySnapshot(list, &seed);
+	if (snapshot != NULL) {
+		BOOL found = NO;
+		for (CFIndex i = 0; i < CFArrayGetCount(snapshot); i++) {
+			LSSharedFileListItemRef item = (LSSharedFileListItemRef)CFArrayGetValueAtIndex(snapshot, i);
+			NSString *name = CFBridgingRelease(LSSharedFileListItemCopyDisplayName(item));
+			if (name != nil && [name caseInsensitiveCompare:pool] == NSOrderedSame) {
+				found = YES;
+				break;
+			}
+			NSURL *existing = CFBridgingRelease(LSSharedFileListItemCopyResolvedURL(item,
+			    kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes, NULL));
+			NSString *path = existing.path;
+			found = existing.isFileURL && (existing.host.length == 0 ||
+			    [existing.host.lowercaseString isEqualToString:@"localhost"]) &&
+			    path != nil && [path caseInsensitiveCompare:url.path] == NSOrderedSame;
+			[existing stopAccessingSecurityScopedResource];
+			if (found)
+				break;
+		}
+		CFRelease(snapshot);
+		/* Inserting an existing URL can move it and change its display name. */
+		if (!found && matches_mount_point(url, entry) && LSSharedFileListGetSeedValue(list) == seed) {
+			LSSharedFileListItemRef item = LSSharedFileListInsertItemURL(list,
+			    kLSSharedFileListItemLast, (__bridge CFStringRef)pool, NULL,
+			    (__bridge CFURLRef)url, NULL, NULL);
+			if (item != NULL)
+				CFRelease(item);
+		}
+	}
+	CFRelease(list);
+}
+#pragma clang diagnostic pop
+
 /* Read one line from the specific helper instance after it has started
  * listening on the App Group socket. Output may be split across reads. */
 static BOOL
@@ -359,11 +407,31 @@ wait_for_cli(dispatch_block_t operation, int (^result)(void))
 }
 
 static int
+complete_mount_cli(NSURL *path, NSError *error, NSString *pool)
+{
+	if (error != nil) {
+		fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
+		return (1);
+	}
+	if (!path.isFileURL) {
+		fprintf(stderr, "FSKit did not return a mount path.\n");
+		return (1);
+	}
+	NSURL *url = mount_path(path);
+	struct statfs entry;
+	if (url != nil && find_mount(url, pool, NULL, &entry) == 0)
+		add_finder_volume(url, pool, &entry);
+	printf("%s\n", path.fileSystemRepresentation);
+	return (0);
+}
+
+static int
 mount_cli(const char *address, BOOL readOnly)
 {
 	NSString *string = [NSString stringWithUTF8String:address];
 	NSURL *url = string != nil ? [NSURL URLWithString:string encodingInvalidCharacters:NO] : nil;
-	if (!pool_in_url(url)) {
+	NSString *pool = pool_in_url(url);
+	if (pool == nil) {
 		fprintf(stderr, "Invalid ZFS resource URL. Expected zfs://localhost/<pool>.\n");
 		return (1);
 	}
@@ -384,13 +452,7 @@ mount_cli(const char *address, BOOL readOnly)
 	return (wait_for_cli(^{
 		request_mount(client, url, readOnly, ^(NSURL *path, NSError *error) {
 			dispatch_async(dispatch_get_main_queue(), ^{
-				if (error != nil)
-					fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
-				else if (path.isFileURL)
-					printf("%s\n", path.fileSystemRepresentation);
-				else
-					fprintf(stderr, "FSKit did not return a mount path.\n");
-				status = error == nil && path.isFileURL ? 0 : 1;
+				status = complete_mount_cli(path, error, pool);
 			});
 		});
 	}, ^int { return (status); }));
@@ -479,6 +541,7 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 	NSTimer *_mountWatch;
 	fsid_t _mountID;
 	BOOL _hasMountID;
+	BOOL _addFinderLocation;
 	BOOL _helperExited;
 	BOOL _outputEnded;
 	BOOL _quitRequested;
@@ -949,6 +1012,7 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 		return;
 	}
 	_mountURL = mount_path(path);
+	_addFinderLocation = error == nil;
 	[self setState:HostMounted status:@"Waiting to verify the mount point reported by FSKit…"];
 	[self refreshMount:nil];
 	if (_state == HostMounted && _mountURL != nil) {
@@ -991,6 +1055,10 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 		_statusLabel.stringValue = [NSString stringWithFormat:@"Mounted %@at %@",
 		    (entry.f_flags & MNT_RDONLY) ? @"read-only " : @"", url.path];
 		[self updateControls];
+	}
+	if (_addFinderLocation) {
+		_addFinderLocation = NO;
+		add_finder_volume(url, _pool, &entry);
 	}
 }
 
@@ -1082,6 +1150,7 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 	[_mountWatch invalidate];
 	_mountWatch = nil;
 	_hasMountID = NO;
+	_addFinderLocation = NO;
 	_mountURL = nil;
 	_pool = nil;
 	if (_externalSession) {

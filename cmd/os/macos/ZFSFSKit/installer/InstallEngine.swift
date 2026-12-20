@@ -1,0 +1,763 @@
+// SPDX-License-Identifier: CDDL-1.0
+
+import AppKit
+import Darwin
+import Foundation
+import Security
+
+enum InstallEngine {
+    static var destination: URL {
+        home.appendingPathComponent("Applications/ZFSFSKit.app", isDirectory: true)
+    }
+
+    static var cliDirectory: URL {
+        home.appendingPathComponent(".local/bin", isDirectory: true)
+    }
+
+    static func preflight(includeCLI: Bool, updatePath: Bool,
+                          language: InstallLanguage = .preferred) throws -> [String] {
+        do {
+            return try transaction(language: language).preflight(includeCLI: includeCLI, updatePath: updatePath)
+        } catch {
+            throw InstallerError.localized(error, for: language, fallback: .preflightFailed)
+        }
+    }
+
+    static func install(includeCLI: Bool, updatePath: Bool, language: InstallLanguage = .preferred,
+                        progress: @escaping @Sendable (Double, String) -> Void) throws -> [String] {
+        do {
+            return try transaction(language: language).install(
+                includeCLI: includeCLI, updatePath: updatePath, progress: progress)
+        } catch {
+            throw InstallerError.localized(error, for: language, fallback: .installationFailed)
+        }
+    }
+
+    private static var home: URL {
+        FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
+    }
+
+    private static func transaction(language: InstallLanguage) throws -> InstallTransaction {
+        let bundle = Bundle.main
+        guard let id = bundle.object(forInfoDictionaryKey: "TargetBundleID") as? String,
+              id.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\z"#,
+                       options: .regularExpression) != nil else {
+            throw InstallerError(.configuration)
+        }
+        let installer = try SignedCode(bundle.bundleURL, label: EngineMessage.installer.text(language))
+        let team = try installer.team()
+        let channel = try installer.channel(team: team)
+        let payload = bundle.bundleURL.appendingPathComponent("Contents/Helpers/ZFSFSKit.app")
+        let searchPath = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+            .split(separator: ":").filter { $0.hasPrefix("/") }.map(String.init)
+        let usualPath = ["/usr/local/bin", "/usr/local/sbin", "/opt/homebrew/bin",
+                         "/opt/homebrew/sbin", "/opt/local/bin", "/opt/local/sbin",
+                         "/opt/zfs/bin", "/opt/zfs/sbin", "/usr/bin", "/usr/sbin", "/bin", "/sbin"]
+
+        return InstallTransaction(
+            home: home, payload: payload, language: language,
+            alternateCLI: Array(Set(searchPath + usualPath)).map { URL(fileURLWithPath: $0) },
+            verifyPayload: { url in
+                try verifyBundle(url, id: id, team: team, expectedChannel: channel, language: language)
+            },
+            verifyExisting: { url in
+                try verifyBundle(url, id: id, team: team, expectedChannel: nil, language: language)
+            },
+            checkInactive: { try checkInactive(id: id) },
+            checkOtherApps: { destination in
+                let registered = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id)
+                let standard = URL(fileURLWithPath: "/Applications/ZFSFSKit.app")
+                let allowed = [destination.path, payload.path]
+                for app in registered + [standard] where !allowed.contains(app.standardizedFileURL.path) {
+                    if try FileEntry.at(app) != nil {
+                        throw InstallerError(.otherApp)
+                    }
+                }
+            },
+            copy: { source, target in
+                _ = try run("/usr/bin/ditto", [source.path, target.path],
+                            message: .copyFailed)
+            }
+        )
+    }
+
+    private static func verifyBundle(_ app: URL, id: String, team: String,
+                                     expectedChannel: SigningChannel?, language: InstallLanguage) throws -> [String] {
+        let contents = app.appendingPathComponent("Contents")
+        let extensionURL = contents.appendingPathComponent("Extensions/ZFSFSKit.appex")
+        let service = contents.appendingPathComponent("Helpers/zfs-fskit-pool.app")
+        let frameworks = contents.appendingPathComponent("Frameworks")
+        let appLabel = EngineMessage.app.text(language)
+        let roles = [(app, id, appLabel),
+                     (extensionURL, "\(id).fsext", EngineMessage.fileSystemExtension.text(language)),
+                     (service, "\(id).pool", EngineMessage.poolService.text(language))]
+        let host = try SignedCode(app, label: appLabel)
+        let channel = try host.channel(team: team)
+        if let expectedChannel, channel != expectedChannel {
+            throw InstallerError(.differingChannels)
+        }
+
+        let device = expectedChannel == .development ? try provisioningDevice() : nil
+        for (url, identifier, label) in roles {
+            let code = try SignedCode(url, label: label)
+            try code.verify(team: team, channel: channel, identifier: identifier)
+            if let expectedChannel {
+                let profile = url.appendingPathComponent("Contents/embedded.provisionprofile")
+                let data = try run("/usr/bin/security", ["cms", "-D", "-i", profile.path],
+                                   message: .readProfile, argument: label)
+                let cert = try code.leafCertificate()
+                try validateProfile(data, label: label, id: identifier, team: team,
+                                    channel: expectedChannel, device: device, certificate: cert)
+            }
+        }
+        let broker = service.appendingPathComponent("Contents/MacOS/zfs-fskit-disks")
+        try SignedCode(broker, label: EngineMessage.deviceHelper.text(language)).verify(
+            team: team, channel: channel, identifier: "\(id).pool.disks")
+        if expectedChannel != nil {
+            for tool in InstallTransaction.cliTools.prefix(2) {
+                try SignedCode(app.appendingPathComponent(tool.path), label: tool.name)
+                    .verify(team: team, channel: channel)
+            }
+            if try FileEntry.at(frameworks) != nil {
+                let libraries = try FileManager.default.contentsOfDirectory(
+                    at: frameworks, includingPropertiesForKeys: nil)
+                for library in libraries where library.pathExtension == "dylib" {
+                    try SignedCode(library, label: EngineMessage.library.text(language))
+                        .verify(team: team, channel: channel)
+                }
+            }
+        }
+
+        if expectedChannel == .development {
+            return [EngineMessage.developmentBuild.text(language)]
+        }
+        return []
+    }
+
+    private static func provisioningDevice() throws -> String {
+        let message = EngineMessage.identifyMac
+        let data = try run("/usr/sbin/system_profiler", ["-json", "SPHardwareDataType"], message: message)
+        guard let report = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let hardware = report["SPHardwareDataType"] as? [[String: Any]],
+              let device = hardware.first?["provisioning_UDID"] as? String, !device.isEmpty else {
+            throw InstallerError(message)
+        }
+        return device
+    }
+
+    private static func checkInactive(id: String) throws {
+        for app in NSWorkspace.shared.runningApplications {
+            if let runningID = app.bundleIdentifier,
+               [id, "\(id).fsext", "\(id).pool"].contains(runningID) {
+                throw InstallerError(.runningApp)
+            }
+        }
+        // Terminal-launched services do not have to appear in NSWorkspace.
+        let tasks = try run("/bin/ps", ["-A", "-o", "comm="],
+                            message: .checkProcesses)
+        let names = Set(["ZFSFSKit", "ZFSFSKitActivator", "zfs-fskit-pool", "zfs-fskit-disks"])
+        for task in String(decoding: tasks, as: UTF8.self).split(separator: "\n") {
+            let executable = URL(fileURLWithPath: task.trimmingCharacters(in: .whitespaces))
+            if names.contains(executable.lastPathComponent) {
+                throw InstallerError(.runningApp)
+            }
+        }
+        var entries: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo_r_np(&entries, MNT_NOWAIT)
+        guard count > 0, let entries else {
+            throw InstallerError(.checkMounts)
+        }
+        defer { free(entries) }
+        for var mount in UnsafeBufferPointer(start: entries, count: Int(count)) {
+            if fixedString(&mount.f_fstypename) == "zfs" ||
+                fixedString(&mount.f_mntfromname).hasPrefix("zfs://") {
+                throw InstallerError(.unmountVolumes)
+            }
+        }
+    }
+
+    private static func fixedString<T>(_ value: inout T) -> String {
+        withUnsafeBytes(of: &value) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+}
+
+struct InstallerError: LocalizedError {
+    private let render: @Sendable (InstallLanguage) -> String
+    private var language: InstallLanguage?
+
+    init(_ message: String) { render = { _ in message } }
+
+    init(_ key: EngineMessage, _ argument: String? = nil, language: InstallLanguage? = nil) {
+        self.language = language
+        render = { key.text($0, argument) }
+    }
+
+    var errorDescription: String? { render(language ?? .preferred) }
+
+    static func localized(_ error: Error, for language: InstallLanguage,
+                          fallback: EngineMessage) -> Self {
+        var result = error as? Self ?? Self(fallback)
+        result.language = language
+        return result
+    }
+}
+
+enum SigningChannel: String {
+    case development = "1.2.840.113635.100.6.1.12"
+    case developerID = "1.2.840.113635.100.6.1.13"
+}
+
+private struct SignedCode {
+    let handle: SecStaticCode
+    let label: String
+
+    init(_ url: URL, label: String) throws {
+        self.label = label
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+              let code else {
+            throw InstallerError(.readSignature, label)
+        }
+        handle = code
+    }
+
+    private func information() throws -> NSDictionary {
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(handle, SecCSFlags(rawValue: kSecCSSigningInformation),
+                                            &information) == errSecSuccess,
+              let information else {
+            throw InstallerError(.readSignature, label)
+        }
+        return information as NSDictionary
+    }
+
+    func team() throws -> String {
+        guard let team = try information()[kSecCodeInfoTeamIdentifier] as? String,
+              team.range(of: #"^[A-Z0-9]{10}\z"#, options: .regularExpression) != nil else {
+            throw InstallerError(.noTeam, label)
+        }
+        return team
+    }
+
+    func leafCertificate() throws -> Data {
+        guard let cert = (try information()[kSecCodeInfoCertificates] as? [SecCertificate])?.first else {
+            throw InstallerError(.noCertificate, label)
+        }
+        return SecCertificateCopyData(cert) as Data
+    }
+
+    func channel(team: String) throws -> SigningChannel {
+        if try matches(team: team, channel: .developerID) { return .developerID }
+        if try matches(team: team, channel: .development) { return .development }
+        throw InstallerError(.invalidSignature, label)
+    }
+
+    func verify(team: String, channel: SigningChannel, identifier: String? = nil) throws {
+        guard try matches(team: team, channel: channel, identifier: identifier) else {
+            throw InstallerError(.signatureMismatch, label)
+        }
+    }
+
+    private func matches(team: String, channel: SigningChannel,
+                         identifier: String? = nil) throws -> Bool {
+        var expression = """
+            anchor apple generic and certificate leaf[subject.OU] = "\(team)" and             certificate leaf[field.\(channel.rawValue)] exists
+            """
+        if let identifier { expression += " and identifier \"\(identifier)\"" }
+        var requirement: SecRequirement?
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate |
+                              kSecCSCheckNestedCode | kSecCSRestrictSymlinks)
+        guard SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
+              let requirement else {
+            throw InstallerError(.prepareSignatureCheck)
+        }
+        return SecStaticCodeCheckValidity(handle, flags, requirement) == errSecSuccess
+    }
+}
+
+func validateProfile(_ data: Data, label: String, id: String, team: String,
+                     channel: SigningChannel, device: String?, certificate: Data,
+                     now: Date = Date()) throws {
+    guard let profile = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+          let entitlements = profile["Entitlements"] as? [String: Any],
+          profile["TeamIdentifier"] as? [String] == [team],
+          entitlements["com.apple.developer.team-identifier"] as? String == team,
+          entitlements["com.apple.application-identifier"] as? String == "\(team).\(id)",
+          (profile["Platform"] as? [String])?.contains("OSX") == true,
+          (profile["DeveloperCertificates"] as? [Data])?.contains(certificate) == true else {
+        throw InstallerError(.profileMismatch, label)
+    }
+    guard let expiration = profile["ExpirationDate"] as? Date, expiration > now else {
+        throw InstallerError(.profileExpired, label)
+    }
+    switch channel {
+    case .developerID:
+        guard profile["ProvisionsAllDevices"] as? Bool == true else {
+            throw InstallerError(.profileWrongChannel, label)
+        }
+    case .development:
+        guard let device, let devices = profile["ProvisionedDevices"] as? [String],
+              devices.contains(where: { $0.caseInsensitiveCompare(device) == .orderedSame }) else {
+            throw InstallerError(.profileNoDevice, label)
+        }
+    }
+}
+
+private func run(_ executable: String, _ arguments: [String], message: EngineMessage,
+                 argument: String? = nil) throws -> Data {
+    let task = Process()
+    let output = Pipe()
+    task.executableURL = URL(fileURLWithPath: executable)
+    task.arguments = arguments
+    task.standardInput = FileHandle.nullDevice
+    task.standardOutput = output
+    task.standardError = FileHandle.nullDevice
+    do { try task.run() } catch { throw InstallerError(message, argument) }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    guard task.terminationStatus == 0 else { throw InstallerError(message, argument) }
+    return data
+}
+
+struct InstallTransaction {
+    let home: URL
+    let payload: URL
+    var language: InstallLanguage = .preferred
+    let alternateCLI: [URL]
+    let verifyPayload: (URL) throws -> [String]
+    let verifyExisting: (URL) throws -> [String]
+    let checkInactive: () throws -> Void
+    let checkOtherApps: (URL) throws -> Void
+    let copy: (URL, URL) throws -> Void
+
+    private var applications: URL { home.appendingPathComponent("Applications", isDirectory: true) }
+    private var destination: URL { applications.appendingPathComponent("ZFSFSKit.app", isDirectory: true) }
+    private var local: URL { home.appendingPathComponent(".local", isDirectory: true) }
+    private var bin: URL { local.appendingPathComponent("bin", isDirectory: true) }
+    private var profile: URL { home.appendingPathComponent(".zprofile") }
+
+    static let cliTools = [
+        (name: "zfs-fskit", path: "Contents/Helpers/FSKitCLI/zfs-fskit"),
+        (name: "zfs-fskit-files", path: "Contents/Helpers/FSKitCLI/zfs-fskit-files"),
+        (name: "zfs-fskit-host", path: "Contents/MacOS/ZFSFSKitActivator"),
+        (name: "zfs-fskit-pool", path: "Contents/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-pool"),
+        (name: "zfs-fskit-disks", path: "Contents/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-disks"),
+    ]
+
+    private static let pathMarker = "# OpenZFS FSKit PATH"
+    private static let pathBlock = """
+
+        # OpenZFS FSKit PATH
+        case ":${PATH-}:" in
+          *":$HOME/.local/bin:"*) ;;
+          *) export PATH="${PATH-}${PATH:+:}$HOME/.local/bin" ;;
+        esac
+
+        """
+
+    private struct Link {
+        let url: URL
+        let target: URL
+    }
+
+    private struct Plan {
+        let app: FileEntry?
+        let profile: FileEntry?
+        let appendPath: Bool
+        let links: [Link]
+        let messages: [String]
+    }
+
+    func preflight(includeCLI: Bool, updatePath: Bool) throws -> [String] {
+        do {
+            return try plan(includeCLI: includeCLI, updatePath: updatePath).messages
+        } catch { throw InstallerError.localized(error, for: language, fallback: .preflightFailed) }
+    }
+
+    private func plan(includeCLI: Bool, updatePath: Bool) throws -> Plan {
+        var messages = try verifyPayload(payload)
+        try checkInactive()
+        try checkOtherApps(destination)
+        try validateDirectory(applications)
+        let previous = try FileEntry.at(destination)
+        if let previous {
+            guard previous.type == S_IFDIR, previous.owner == geteuid() else {
+                throw InstallerError(.destinationOccupied)
+            }
+            do { _ = try verifyExisting(destination) }
+            catch {
+                throw InstallerError(.existingUntrusted)
+            }
+        }
+
+        for tool in Self.cliTools {
+            let executable = payload.appendingPathComponent(tool.path)
+            guard let entry = try FileEntry.at(executable), entry.type == S_IFREG,
+                  access(executable.path, X_OK) == 0 else {
+                throw InstallerError(.toolMissing, tool.name)
+            }
+        }
+        guard includeCLI else {
+            return Plan(app: previous, profile: nil, appendPath: false, links: [], messages: messages)
+        }
+        try validateDirectory(local)
+        try validateDirectory(bin)
+
+        var links: [Link] = []
+        func consider(_ name: String, _ path: String) throws {
+            let link = Link(url: bin.appendingPathComponent(name),
+                            target: destination.appendingPathComponent(path))
+            if try FileEntry.at(link.url) == nil {
+                links.append(link)
+            } else if !isOurLink(link) {
+                messages.append(EngineMessage.keepExistingCommand.text(language, name))
+            }
+        }
+        for tool in Self.cliTools { try consider(tool.name, tool.path) }
+
+        let aliasNames = ["zfs", "zpool"]
+        let aliasTarget = Self.cliTools[0].path
+        if aliasNames.contains(where: { hasAliasConflict($0, target: aliasTarget) }) {
+            messages.append(EngineMessage.aliasConflict.text(language))
+        } else {
+            for name in aliasNames { try consider(name, aliasTarget) }
+        }
+
+        var previousProfile: FileEntry?
+        var appendPath = false
+        if updatePath {
+            previousProfile = try FileEntry.at(profile)
+            if let previousProfile {
+                let file = try openProfile(expected: previousProfile)
+                defer { try? file.close() }
+                let data = try file.readToEnd() ?? Data()
+                appendPath = data.range(of: Data(Self.pathBlock.utf8)) == nil
+                if appendPath, data.range(of: Data(Self.pathMarker.utf8)) != nil {
+                    throw InstallerError(.incompletePathBlock)
+                }
+            } else {
+                appendPath = true
+            }
+        }
+        return Plan(app: previous, profile: previousProfile, appendPath: appendPath,
+                    links: links, messages: messages)
+    }
+
+    private func hasAliasConflict(_ name: String, target: String) -> Bool {
+        let link = Link(url: bin.appendingPathComponent(name),
+                        target: destination.appendingPathComponent(target))
+        do {
+            if try FileEntry.at(link.url) != nil, !isOurLink(link) { return true }
+            for directory in alternateCLI where directory.resolvingSymlinksInPath().path != bin.path {
+                if try FileEntry.at(directory.appendingPathComponent(name)) != nil { return true }
+            }
+            return false
+        } catch { return true }
+    }
+
+    private func isOurLink(_ link: Link) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: link.url.path)) == link.target.path
+    }
+
+    func install(includeCLI: Bool, updatePath: Bool, progress: (Double, String) -> Void) throws -> [String] {
+        var createdDirectories: [(URL, FileEntry)] = []
+        var cleanups: [URL] = []
+        var changes: [Change] = []
+        var createdLinks: [(Link, FileEntry)] = []
+        var cliDirectoryFD: Int32?
+        var committed = false
+        var preserveBackups = false
+        // A directory lock coordinates installer instances without leaving a lock file.
+        let lock = open(home.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard lock >= 0 else {
+            throw InstallerError(.openHome, language: language)
+        }
+        defer {
+            if let cliDirectoryFD { close(cliDirectoryFD) }
+            close(lock)
+        }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+            throw InstallerError(.installerBusy, language: language)
+        }
+        defer {
+            if !preserveBackups {
+                for url in cleanups { try? FileManager.default.removeItem(at: url) }
+            }
+            if !committed {
+                for (directory, entry) in createdDirectories.reversed() {
+                    if entry.sameFile(as: try? FileEntry.at(directory)) { _ = rmdir(directory.path) }
+                }
+            }
+        }
+        do {
+            progress(0.08, EngineMessage.progressCheck.text(language))
+            let plan = try plan(includeCLI: includeCLI, updatePath: updatePath)
+            var messages = plan.messages
+
+            try createDirectory(applications, created: &createdDirectories)
+            let staging = try temporaryDirectory(in: applications)
+            cleanups.append(staging)
+            // An extensionless staging name keeps the copy out of Launch Services.
+            let incoming = staging.appendingPathComponent("Anwendung")
+            progress(0.28, EngineMessage.progressCopy.text(language))
+            try copy(payload, incoming)
+            _ = try verifyPayload(incoming)
+
+            var incomingProfile: URL?
+            if plan.appendPath {
+                let directory = try temporaryDirectory(in: home)
+                cleanups.append(directory)
+                let file = directory.appendingPathComponent("zprofile")
+                try stageProfile(file, previous: plan.profile)
+                incomingProfile = file
+            }
+
+            progress(0.56, EngineMessage.progressApp.text(language))
+            try validateDirectory(applications)
+            try checkInactive()
+            try checkOtherApps(destination)
+            if plan.app != nil {
+                guard try FileEntry.at(destination) == plan.app else {
+                    throw InstallerError(.previousAppChanged)
+                }
+                _ = try verifyExisting(destination)
+            }
+            try publish(incoming, to: destination, replacing: plan.app, changes: &changes)
+
+            if includeCLI {
+                progress(0.72, EngineMessage.progressTools.text(language))
+                try createDirectory(local, created: &createdDirectories)
+                let localFD = try openDirectory(local)
+                defer { close(localFD) }
+                try createDirectory(bin, parentFD: localFD, created: &createdDirectories)
+                let binFD = try openDirectory(bin)
+                cliDirectoryFD = binFD
+                let openedBin = try FileEntry.at(binFD)
+                let aliases = ["zfs", "zpool"]
+                let aliasConflict = aliases.contains { hasAliasConflict($0, target: Self.cliTools[0].path) }
+                for link in plan.links {
+                    let name = link.url.lastPathComponent
+                    if aliasConflict, aliases.contains(name) {
+                        messages.append(EngineMessage.skipAlias.text(language, name))
+                        continue
+                    }
+                    if symlinkat(link.target.path, binFD, name) == 0 {
+                        if let entry = try FileEntry.at(binFD, name: name) { createdLinks.append((link, entry)) }
+                    } else if errno == EEXIST {
+                        if !isOurLink(link) {
+                            messages.append(EngineMessage.keepNewCommand.text(language, name))
+                        }
+                    } else {
+                        throw InstallerError(.createCommand, name)
+                    }
+                }
+                guard openedBin.sameFile(as: try FileEntry.at(bin)) else {
+                    throw InstallerError(.binChanged)
+                }
+            }
+
+            if let incomingProfile {
+                progress(0.90, EngineMessage.progressPath.text(language))
+                try publish(incomingProfile, to: profile, replacing: plan.profile, changes: &changes)
+                messages.append(EngineMessage.restartTerminal.text(language))
+            }
+            committed = true
+            progress(1, EngineMessage.progressDone.text(language))
+            return messages
+        } catch {
+            var incompleteLinks = false
+            if let cliDirectoryFD {
+                for (link, entry) in createdLinks.reversed() {
+                    let name = link.url.lastPathComponent
+                    if (try? FileEntry.at(cliDirectoryFD, name: name)) == entry,
+                       unlinkat(cliDirectoryFD, name, 0) != 0 {
+                        incompleteLinks = true
+                    }
+                }
+            }
+            for change in changes.reversed() {
+                if !change.rollback() { preserveBackups = true }
+            }
+            if preserveBackups {
+                throw InstallerError(.incompleteRollback, language: language)
+            }
+            if incompleteLinks {
+                throw InstallerError(.rollbackLink, language: language)
+            }
+            throw InstallerError.localized(error, for: language, fallback: .installationFailed)
+        }
+    }
+
+    private func validateDirectory(_ directory: URL) throws {
+        if let entry = try FileEntry.at(directory) { try validateDirectoryEntry(entry) }
+    }
+
+    private func validateDirectoryEntry(_ entry: FileEntry) throws {
+        guard entry.type == S_IFDIR, entry.owner == geteuid(), entry.mode & 0o022 == 0 else {
+            throw InstallerError(.unsafeDirectory)
+        }
+    }
+
+    private func openDirectory(_ directory: URL) throws -> Int32 {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw InstallerError(.openDirectory)
+        }
+        do { try validateDirectoryEntry(FileEntry.at(fd)) }
+        catch {
+            close(fd)
+            throw error
+        }
+        return fd
+    }
+
+    private func createDirectory(_ directory: URL, parentFD: Int32 = AT_FDCWD,
+                                 created: inout [(URL, FileEntry)]) throws {
+        let path = parentFD == AT_FDCWD ? directory.path : directory.lastPathComponent
+        if mkdirat(parentFD, path, 0o755) == 0 {
+            if let entry = try FileEntry.at(parentFD, name: path) { created.append((directory, entry)) }
+        } else if errno != EEXIST {
+            throw InstallerError(.createDirectory)
+        }
+        try validateDirectory(directory)
+    }
+
+    private func temporaryDirectory(in directory: URL) throws -> URL {
+        var template = Array(directory.appendingPathComponent(".openzfs-fskit.XXXXXX").path.utf8CString)
+        return try template.withUnsafeMutableBufferPointer { buffer in
+            guard let path = mkdtemp(buffer.baseAddress!) else {
+                throw InstallerError(.stagingDirectory)
+            }
+            return URL(fileURLWithPath: String(cString: path), isDirectory: true)
+        }
+    }
+
+    private func openProfile(expected: FileEntry) throws -> FileHandle {
+        guard expected.type == S_IFREG, expected.owner == geteuid(), expected.links == 1 else {
+            throw InstallerError(.profileFileType)
+        }
+        let descriptor = open(profile.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw InstallerError(.readShellProfile)
+        }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        guard try FileEntry.at(descriptor) == expected else {
+            throw InstallerError(.shellProfileChanged)
+        }
+        return file
+    }
+
+    private func stageProfile(_ url: URL, previous: FileEntry?) throws {
+        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else {
+            throw InstallerError(.createShellProfile)
+        }
+        let target = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? target.close() }
+        if let previous {
+            let source = try openProfile(expected: previous)
+            defer { try? source.close() }
+            guard fcopyfile(source.fileDescriptor, descriptor, nil, copyfile_flags_t(COPYFILE_ALL)) == 0 else {
+                throw InstallerError(.backupShellProfile)
+            }
+            _ = try target.seekToEnd()
+        }
+        try target.write(contentsOf: Data(("\n" + Self.pathBlock).utf8))
+        try target.synchronize()
+    }
+}
+
+private struct FileEntry: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let mode: mode_t
+    let owner: uid_t
+    let links: nlink_t
+    let size: off_t
+    let modification: timespec
+    let change: timespec
+
+    var type: mode_t { mode & S_IFMT }
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+        mode = info.st_mode
+        owner = info.st_uid
+        links = info.st_nlink
+        size = info.st_size
+        modification = info.st_mtimespec
+        change = info.st_ctimespec
+    }
+
+    static func at(_ url: URL) throws -> Self? {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return Self(info) }
+        if errno == ENOENT { return nil }
+        throw InstallerError(.inspectPath)
+    }
+
+    static func at(_ parentFD: Int32, name: String) throws -> Self? {
+        var info = stat()
+        if fstatat(parentFD, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return Self(info) }
+        if errno == ENOENT { return nil }
+        throw InstallerError(.inspectLink)
+    }
+
+    static func at(_ fd: Int32) throws -> Self {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            throw InstallerError(.inspectFile)
+        }
+        return Self(info)
+    }
+
+    func sameFile(as other: Self?) -> Bool {
+        device == other?.device && inode == other?.inode
+    }
+
+    static func == (left: Self, right: Self) -> Bool {
+        left.sameFile(as: right) && left.mode == right.mode && left.owner == right.owner &&
+            left.links == right.links && left.size == right.size &&
+            left.modification.tv_sec == right.modification.tv_sec &&
+            left.modification.tv_nsec == right.modification.tv_nsec &&
+            left.change.tv_sec == right.change.tv_sec && left.change.tv_nsec == right.change.tv_nsec
+    }
+}
+
+private struct Change {
+    let stage: URL
+    let destination: URL
+    let installed: FileEntry
+    let backup: FileEntry?
+
+    func rollback() -> Bool {
+        guard installed.sameFile(as: try? FileEntry.at(destination)) else { return false }
+        let flags: UInt32
+        if let backup {
+            guard backup.sameFile(as: try? FileEntry.at(stage)) else { return false }
+            flags = UInt32(RENAME_SWAP | RENAME_NOFOLLOW_ANY)
+        } else {
+            flags = UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)
+        }
+        return renamex_np(destination.path, stage.path, flags) == 0
+    }
+}
+
+private func publish(_ stage: URL, to destination: URL, replacing previous: FileEntry?,
+                     changes: inout [Change]) throws {
+    guard try FileEntry.at(destination) == previous, let staged = try FileEntry.at(stage) else {
+        throw InstallerError(.destinationChanged)
+    }
+    let flags = UInt32((previous == nil ? RENAME_EXCL : RENAME_SWAP) | RENAME_NOFOLLOW_ANY)
+    guard renamex_np(stage.path, destination.path, flags) == 0 else {
+        throw InstallerError(.publishFailed)
+    }
+    // Record the actual displaced file so a concurrent edit can be returned
+    // intact if the destination changed between the check and the swap.
+    let displaced = previous == nil ? nil : try? FileEntry.at(stage)
+    changes.append(Change(stage: stage, destination: destination, installed: staged, backup: displaced))
+    if let previous, !previous.sameFile(as: displaced) {
+        throw InstallerError(.concurrentDestinationChange)
+    }
+}

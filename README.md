@@ -12,6 +12,15 @@ alignment, without APFS or image files on the SSDs. The separate
 Four files on a single disk share one failure domain. Even separate SSDs
 in the same enclosure share power and a USB connection.
 
+## Graphical installer for Apple silicon
+
+The [installer](cmd/os/macos/ZFSFSKit/installer/README.md) includes the host,
+FSKit extension, pool service and an optional set of Terminal commands.
+It requires macOS 27 or later. It selects German, English, French or Spanish
+from the preferred system languages, with English as the fallback.
+The installer does not partition drives. The `zpool` and `zfs` shortcuts
+cover a subset of the upstream commands for pools created by this branch.
+
 ## Build and test
 
 Use an Apple Silicon Mac, Xcode with the macOS 27 SDK, Homebrew, Python 3.9 or later and a short,

@@ -1,5 +1,9 @@
 # Packaging the macOS FSKit application
 
+For an installer with a language picker, per-user installation, Terminal
+commands and an Xcode export archive, follow the
+[installer build guide](../installer/README.md).
+
 Run the packager from a configured FSKit build with the macOS toolchain,
 Python 3, and the Homebrew libraries used by the build. The packager reads
 the outputs of `make fskit-lab`. It copies code into a fresh staging

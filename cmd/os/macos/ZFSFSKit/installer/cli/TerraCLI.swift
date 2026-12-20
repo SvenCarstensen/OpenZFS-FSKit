@@ -1,0 +1,772 @@
+// SPDX-License-Identifier: CDDL-1.0
+
+import Darwin
+import Foundation
+import Security
+
+private struct CLIError: Error {
+    let message: String
+    let status: Int32
+
+    init(_ message: String, status: Int32 = 1) {
+        self.message = message
+        self.status = status
+    }
+}
+
+private struct FileError: Error {
+    let path: String
+    let code: Int32
+
+    init(_ path: String, code: Int32 = errno) {
+        self.path = path
+        self.code = code
+    }
+}
+
+private func validPool(_ pool: String) -> Bool {
+    pool.range(of: #"\A[A-Za-z][A-Za-z0-9_.-]{0,62}\z"#, options: .regularExpression) != nil &&
+        !["mirror", "raidz", "draid", "spare", "log"].contains(pool)
+}
+
+private func memberUUID(_ value: String) -> String? {
+    guard let uuid = UUID(uuidString: value), uuid.uuidString == value.uppercased(),
+          uuid.uuidString != "00000000-0000-0000-0000-000000000000" else { return nil }
+    return uuid.uuidString
+}
+
+private func validatedMembers(_ values: [String]) throws -> [String] {
+    let members = values.compactMap(memberUUID)
+    guard values.count == 4, members.count == 4, Set(members).count == 4 else {
+        throw CLIError("Vier verschiedene GPT-Partitions-UUIDs sind erforderlich.")
+    }
+    return members
+}
+
+private func decimal(_ value: Substring) -> UInt64? {
+    guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+    return UInt64(value)
+}
+
+private func validSize(_ size: Int64) -> Bool {
+    size >= 64 * 1024 * 1024 && size.isMultiple(of: 4096)
+}
+
+private struct PoolRecord: Codable {
+    let pool: String
+    let members: [String]
+    let sizes: [Int64]
+    let guid: String
+
+    func checked(for name: String) throws -> PoolRecord {
+        guard validPool(name), pool == name, sizes.count == 4, sizes.allSatisfy(validSize),
+              let guid = decimal(guid[...]), guid != 0 else {
+            throw CLIError("Ungültiger Poolname, ungültige GUID oder ungültige Partitionsgrößen in pool.json.")
+        }
+        return PoolRecord(pool: name, members: try validatedMembers(members), sizes: sizes, guid: String(guid))
+    }
+}
+
+private final class Descriptor {
+    let fd: Int32
+
+    init(_ fd: Int32, path: String) throws {
+        guard fd >= 0 else { throw FileError(path) }
+        self.fd = fd
+    }
+
+    deinit { close(fd) }
+
+    func info(_ path: String) throws -> stat {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw FileError(path) }
+        return info
+    }
+}
+
+private struct PoolStore {
+    let home: String
+    private let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    private let base = "OpenZFS-FSKit"
+    private let config = "pool.json"
+
+    @discardableResult
+    private func check(_ descriptor: Descriptor, name: String, file: Bool = false,
+                       privateMode: mode_t? = nil) throws -> stat {
+        let info = try descriptor.info(name)
+        let type = file ? S_IFREG : S_IFDIR
+        let mode = info.st_mode & 0o7777
+        guard info.st_uid == getuid(), (info.st_mode & S_IFMT) == type,
+              file ? info.st_nlink == 1 : true,
+              privateMode.map({ $0 == mode }) ?? ((mode & 0o022) == 0) else {
+            throw CLIError("Unsichere Eigentumsrechte, Zugriffsrechte oder Dateityp bei \(name).")
+        }
+        if file || privateMode != nil {
+            errno = 0
+            if let acl = acl_get_fd_np(descriptor.fd, ACL_TYPE_EXTENDED) {
+                acl_free(UnsafeMutableRawPointer(acl))
+                throw CLIError("\(name) darf keine erweiterte ACL haben.")
+            }
+            guard errno == ENOENT else { throw FileError(name) }
+        }
+        return info
+    }
+
+    private func directory(_ name: String, under parent: Descriptor, create: Bool,
+                           privateMode: Bool) throws -> Descriptor {
+        if create, mkdirat(parent.fd, name, 0o700) != 0, errno != EEXIST {
+            throw FileError(name)
+        }
+        let dir = try Descriptor(openat(parent.fd, name, directoryFlags), path: name)
+        try check(dir, name: name, privateMode: privateMode ? 0o700 : nil)
+        return dir
+    }
+
+    private func baseDirectory(create: Bool = false) throws -> Descriptor {
+        let homeFD = try Descriptor(open(home, (directoryFlags & ~O_NOFOLLOW) | O_NOFOLLOW_ANY), path: home)
+        try check(homeFD, name: home)
+        let library = try directory("Library", under: homeFD, create: create, privateMode: false)
+        let support = try directory("Application Support", under: library, create: create, privateMode: false)
+        return try directory(base, under: support, create: create, privateMode: true)
+    }
+
+    func names() throws -> [String] {
+        let baseFD: Descriptor
+        do { baseFD = try baseDirectory() }
+        catch let error as FileError where error.code == ENOENT { return [] }
+        let fd = fcntl(baseFD.fd, F_DUPFD_CLOEXEC, 0)
+        guard fd >= 0 else { throw FileError(base) }
+        guard let stream = fdopendir(fd) else {
+            let error = FileError(base)
+            close(fd)
+            throw error
+        }
+        defer { closedir(stream) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { throw FileError(base) }
+                return names.sorted()
+            }
+            let name = stringFromCField(entry.pointee.d_name)
+            if validPool(name) { names.append(name) }
+        }
+    }
+
+    func read(_ name: String) throws -> PoolRecord {
+        let baseFD = try baseDirectory()
+        let poolFD = try directory(name, under: baseFD, create: false, privateMode: true)
+        let path = "\(name)/\(config)"
+        let file = try Descriptor(openat(poolFD.fd, config, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), path: path)
+        return try decode(file, path: path, maxSize: 4096, privateMode: 0o600).checked(for: name)
+    }
+
+    func importRecord(from path: String) throws -> PoolRecord {
+        var source = stat()
+        guard lstat(path, &source) == 0 else { throw FileError(path) }
+        guard (source.st_mode & S_IFMT) == S_IFREG else {
+            throw CLIError("Für register-config ist eine reguläre Datei erforderlich: \(path)")
+        }
+        let flags = O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC
+        let file = try Descriptor(open(path, flags), path: path)
+        let record = try decode(file, path: path, maxSize: 16 * 1024)
+        return try record.checked(for: record.pool)
+    }
+
+    private func decode(_ file: Descriptor, path: String, maxSize: Int, privateMode: mode_t? = nil) throws -> PoolRecord {
+        let info = try check(file, name: path, file: true, privateMode: privateMode)
+        guard info.st_size <= maxSize else { throw CLIError("Die Datei ist größer als \(maxSize) Byte: \(path)") }
+        let handle = FileHandle(fileDescriptor: file.fd, closeOnDealloc: false)
+        defer { withExtendedLifetime(file) {} }
+        guard let data = try handle.read(upToCount: maxSize + 1), data.count <= maxSize,
+              let pool = try? JSONDecoder().decode(PoolRecord.self, from: data) else {
+            throw CLIError("Ungültiges JSON in \(path).")
+        }
+        return pool
+    }
+
+    func write(_ record: PoolRecord) throws {
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
+        let baseFD = try baseDirectory(create: true)
+        let poolFD = try directory(record.pool, under: baseFD, create: true, privateMode: true)
+        let staging = ".pool-\(UUID().uuidString)"
+        let flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW
+        let fd = try Descriptor(openat(poolFD.fd, staging, flags, 0o600), path: staging)
+        defer { unlinkat(poolFD.fd, staging, 0) }
+        try check(fd, name: staging, file: true, privateMode: 0o600)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let handle = FileHandle(fileDescriptor: fd.fd, closeOnDealloc: false)
+        defer { withExtendedLifetime(fd) {} }
+        try handle.write(contentsOf: encoder.encode(record) + Data([10]))
+        try handle.synchronize()
+        guard renameatx_np(poolFD.fd, staging, poolFD.fd, config, UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { throw CLIError("\(record.pool) ist bereits registriert.") }
+            throw FileError("\(record.pool)/\(config)")
+        }
+    }
+}
+
+private func stringFromCField<T>(_ value: T) -> String {
+    withUnsafeBytes(of: value) { bytes in
+        String(decoding: bytes.prefix(while: { $0 != 0 }), as: UTF8.self)
+    }
+}
+
+private struct Mount: Decodable {
+    let source: String
+    let type: String
+    let path: String
+    let flags: UInt32
+    let extendedFlags: UInt32
+    let blockSize: UInt32?
+    let blocks: UInt64?
+    let freeBlocks: UInt64?
+    let availableBlocks: UInt64?
+
+    var usage: (used: UInt64, available: UInt64)? {
+        guard let blockSize, blockSize > 0, let blocks, let freeBlocks, let availableBlocks,
+              availableBlocks <= freeBlocks, freeBlocks <= blocks else { return nil }
+        let used = (blocks - freeBlocks).multipliedReportingOverflow(by: UInt64(blockSize))
+        let available = availableBlocks.multipliedReportingOverflow(by: UInt64(blockSize))
+        guard !used.overflow, !available.overflow else { return nil }
+        return (used.partialValue, available.partialValue)
+    }
+
+    var pool: String? {
+        guard extendedFlags & UInt32(MNT_EXT_FSKIT) != 0,
+              flags & UInt32(MNT_ROOTFS) == 0 else { return nil }
+        if type == "zfs", validPool(source) { return source }
+        guard source.lowercased().hasPrefix("zfs://localhost/"),
+              let parts = URLComponents(string: source),
+              parts.query == nil, parts.fragment == nil, parts.path.hasPrefix("/") else { return nil }
+        let name = String(parts.path.dropFirst())
+        return validPool(name) ? name : nil
+    }
+}
+
+private struct BrokerStatus {
+    let guid: UInt64
+    let health: String
+    let available: UInt64
+    let used: UInt64
+    let output: String
+
+    init(_ data: Data, pool: String) throws {
+        guard let output = String(data: data, encoding: .utf8) else {
+            throw CLIError("Die Statusausgabe für \(pool) ist ungültig.")
+        }
+        let lines = output.split(separator: "\n")
+        let header = lines.first?.split(separator: " ") ?? []
+        let root = lines.dropFirst().first?.split(separator: " ") ?? []
+        let dataset = lines.last?.split(separator: " ") ?? []
+        guard header.count == 3, header[0] == pool, header[1].hasPrefix("guid="),
+              let guid = decimal(header[1].dropFirst(5)), guid != 0, header[2] == "RAIDZ1",
+              root.count >= 2, root[0] == "root", ["ONLINE", "DEGRADED", "UNHEALTHY"].contains(root[1]),
+              dataset.count == 3, dataset[0] == "dataset", dataset[1].hasPrefix("available_bytes="),
+              dataset[2].hasPrefix("used_bytes="), let available = decimal(dataset[1].dropFirst(16)),
+              let used = decimal(dataset[2].dropFirst(11)) else {
+            throw CLIError("Die Statusausgabe für \(pool) enthält keine gültige Pool-Identität oder Statistik.")
+        }
+        self.guid = guid
+        health = String(root[1])
+        self.available = available
+        self.used = used
+        self.output = output
+    }
+}
+
+private struct InstalledTools {
+    let app: URL
+    let cliDirectory: URL
+    private var serviceDirectory: URL {
+        app.appendingPathComponent("Contents/Helpers/zfs-fskit-pool.app/Contents/MacOS")
+    }
+
+    init(home: String) {
+        if let executable = Self.executableURL() {
+            let parent = executable.deletingLastPathComponent()
+            let helpers = parent.lastPathComponent == "FSKitCLI" ? parent.deletingLastPathComponent() : parent
+            let contents = helpers.deletingLastPathComponent()
+            let app = contents.deletingLastPathComponent()
+            if helpers.lastPathComponent == "Helpers", contents.lastPathComponent == "Contents",
+               app.pathExtension == "app" {
+                self.app = app
+                cliDirectory = parent
+                return
+            }
+        }
+        app = URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent("Applications/ZFSFSKit.app").resolvingSymlinksInPath()
+        let helpers = app.appendingPathComponent("Contents/Helpers")
+        let dedicated = helpers.appendingPathComponent("FSKitCLI")
+        cliDirectory = access(dedicated.appendingPathComponent("zfs-fskit-files").path, X_OK) == 0 ? dedicated : helpers
+    }
+
+    private static func executableURL() -> URL? {
+        var size: UInt32 = UInt32(PATH_MAX)
+        var path = [CChar](repeating: 0, count: Int(size))
+        if _NSGetExecutablePath(&path, &size) != 0 {
+            path = [CChar](repeating: 0, count: Int(size))
+            guard _NSGetExecutablePath(&path, &size) == 0 else { return nil }
+        }
+        guard let executable = path.withUnsafeBufferPointer({ String(validatingUTF8: $0.baseAddress!) }) else { return nil }
+        return URL(fileURLWithPath: executable).resolvingSymlinksInPath()
+    }
+
+    func url(for tool: String) throws -> URL {
+        let url: URL
+        switch tool {
+        case "disks", "pool": url = serviceDirectory.appendingPathComponent("zfs-fskit-\(tool)")
+        case "files": url = cliDirectory.appendingPathComponent("zfs-fskit-files")
+        case "host": url = app.appendingPathComponent("Contents/MacOS/ZFSFSKitActivator")
+        default: throw CLIError("Unbekanntes Werkzeug \(tool).", status: 2)
+        }
+        guard access(url.path, X_OK) == 0 else {
+            throw CLIError("Das installierte Werkzeug fehlt oder ist nicht ausführbar. Erwartet wird \(url.path).")
+        }
+        return url
+    }
+
+    func exec(_ tool: String, arguments: [String]) throws -> Never {
+        let path = try url(for: tool).path
+        let args = ([path] + arguments).map { strdup($0) }
+        defer { args.forEach { free($0) } }
+        guard args.allSatisfy({ $0 != nil }) else { throw FileError(path, code: ENOMEM) }
+        execv(path, args + [nil])
+        throw FileError(path)
+    }
+
+    func checkBroker(_ broker: URL) throws {
+#if !TESTING
+        // The package signs the broker as <host identifier>.pool.disks. Resolve no
+        // nested symlinks before asking sudo to execute this particular Mach-O.
+        guard broker.resolvingSymlinksInPath().path == broker.path,
+              let bundleID = Bundle(url: app)?.bundleIdentifier,
+              bundleID.range(of: #"\A[A-Za-z0-9.-]+\z"#, options: .regularExpression) != nil else {
+            throw CLIError("Der installierte FSKit-Datenträgerbroker ist ungültig.")
+        }
+        let noFlags = SecCSFlags(rawValue: 0)
+        var selfCode: SecCode?
+        var staticSelf: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCopySelf(noFlags, &selfCode) == errSecSuccess, let selfCode,
+              SecCodeCheckValidity(selfCode, noFlags, nil) == errSecSuccess,
+              SecCodeCopyStaticCode(selfCode, noFlags, &staticSelf) == errSecSuccess, let staticSelf,
+              SecCodeCopySigningInformation(staticSelf, SecCSFlags(rawValue: UInt32(kSecCSSigningInformation)), &info) == errSecSuccess,
+              let signing = info as? [String: Any], let team = signing[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.range(of: #"\A[A-Z0-9]{10}\z"#, options: .regularExpression) != nil else {
+            throw CLIError("Die Team-ID der installierten CLI konnte nicht geprüft werden.")
+        }
+        let identity = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier \"\(bundleID).pool.disks\""
+        var requirement: SecRequirement?
+        var code: SecStaticCode?
+        let strict = SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckAllArchitectures))
+        guard SecRequirementCreateWithString(identity as CFString, noFlags, &requirement) == errSecSuccess,
+              let requirement, SecStaticCodeCreateWithPath(broker as CFURL, noFlags, &code) == errSecSuccess,
+              let code, SecStaticCodeCheckValidity(code, strict, requirement) == errSecSuccess else {
+            throw CLIError("Die Signatur des FSKit-Datenträgerbrokers entspricht nicht der installierten CLI.")
+        }
+#endif
+    }
+}
+
+private struct Runtime {
+    let home: String
+    let sudo: String
+    let diskutil: String
+
+    init() throws {
+#if TESTING
+        let env = ProcessInfo.processInfo.environment
+        guard let home = env["TERRACLI_TEST_HOME"], home.hasPrefix("/"),
+              let sudo = env["TERRACLI_TEST_SUDO"], sudo.hasPrefix("/"), sudo != "/usr/bin/sudo",
+              let diskutil = env["TERRACLI_TEST_DISKUTIL"], diskutil.hasPrefix("/"), diskutil != "/usr/sbin/diskutil" else {
+            throw CLIError("Die CLI-Testumgebung fehlt.")
+        }
+        self.home = home
+        self.sudo = sudo
+        self.diskutil = diskutil
+#else
+        guard let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir else {
+            throw CLIError("Das Benutzerverzeichnis konnte nicht ermittelt werden.")
+        }
+        home = String(cString: directory)
+        sudo = "/usr/bin/sudo"
+        diskutil = "/usr/sbin/diskutil"
+#endif
+    }
+
+    func mountedPools() throws -> [String: [Mount]] {
+        let mounts: [Mount]
+#if TESTING
+        guard let json = ProcessInfo.processInfo.environment["TERRACLI_TEST_MOUNTS"] else {
+            throw CLIError("Die synthetische Liste der Einhängungen fehlt.")
+        }
+        mounts = try JSONDecoder().decode([Mount].self, from: Data(json.utf8))
+#else
+        var entries: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo_r_np(&entries, MNT_NOWAIT)
+        defer { free(entries) }
+        guard count > 0, let entries else {
+            throw CLIError("Die aktiven Einhängungen konnten nicht abgefragt werden.")
+        }
+        mounts = UnsafeBufferPointer(start: entries, count: Int(count)).map { entry in
+            Mount(source: stringFromCField(entry.f_mntfromname), type: stringFromCField(entry.f_fstypename),
+                  path: stringFromCField(entry.f_mntonname), flags: entry.f_flags, extendedFlags: entry.f_flags_ext,
+                  blockSize: entry.f_bsize, blocks: entry.f_blocks, freeBlocks: entry.f_bfree,
+                  availableBlocks: entry.f_bavail)
+        }
+#endif
+        var pools: [String: [Mount]] = [:]
+        for entry in mounts {
+            if let name = entry.pool { pools[name, default: []].append(entry) }
+        }
+        return pools
+    }
+
+    func run(_ path: String, arguments: [String], capture: Bool = true) throws -> Data {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: path)
+        task.arguments = arguments
+        task.standardInput = FileHandle.standardInput
+        task.standardError = FileHandle.standardError
+        let pipe = Pipe()
+        task.standardOutput = capture ? pipe : FileHandle.standardOutput
+        try task.run()
+        let data = capture ? pipe.fileHandleForReading.readDataToEndOfFile() : Data()
+        task.waitUntilExit()
+        if task.terminationReason == .uncaughtSignal {
+            throw CLIError("\(task.executableURL?.lastPathComponent ?? path) wurde durch ein Signal beendet.",
+                           status: 128 + task.terminationStatus)
+        }
+        guard task.terminationStatus == 0 else {
+            throw CLIError("\(task.executableURL?.lastPathComponent ?? path) ist fehlgeschlagen (Status \(task.terminationStatus)).",
+                           status: task.terminationStatus)
+        }
+        return data
+    }
+
+    func memberSizes(_ members: [String]) throws -> [Int64] {
+        let data = try run(diskutil, arguments: ["list", "-plist"])
+        let inventory = try PropertyListDecoder().decode(Inventory.self, from: data)
+        var sizes: [String: Int64] = [:]
+        var parents: Set<String> = []
+        for disk in inventory.AllDisksAndPartitions where disk.Content == "GUID_partition_scheme" {
+            for part in disk.Partitions ?? [] {
+                guard let raw = part.DiskUUID, let uuid = memberUUID(raw), members.contains(uuid) else { continue }
+                guard sizes[uuid] == nil, parents.insert(disk.DeviceIdentifier).inserted,
+                      let size = part.Size, validSize(size),
+                      ["6A898CC3-1DD2-11B2-99A6-080020736631", "ZFS", "APPLE_ZFS"].contains(part.Content?.uppercased()) else {
+                    throw CLIError("Widersprüchliche GPT-Partitionsdaten für \(uuid).")
+                }
+                sizes[uuid] = size
+            }
+        }
+        return try members.map { uuid in
+            guard let size = sizes[uuid] else { throw CLIError("Die GPT-Partition \(uuid) ist nicht vorhanden.") }
+            return size
+        }
+    }
+}
+
+private struct Inventory: Decodable {
+    struct Disk: Decodable {
+        struct Partition: Decodable {
+            let DiskUUID: String?
+            let Size: Int64?
+            let Content: String?
+        }
+        let DeviceIdentifier: String
+        let Content: String?
+        let Partitions: [Partition]?
+    }
+    let AllDisksAndPartitions: [Disk]
+}
+
+private struct Commands {
+    let runtime: Runtime
+    let tools: InstalledTools
+    let store: PoolStore
+
+    init(runtime: Runtime) {
+        self.runtime = runtime
+        tools = InstalledTools(home: runtime.home)
+        store = PoolStore(home: runtime.home)
+    }
+
+    private func broker(_ operation: String, pool: String, members: [String],
+                        extra: [String] = [], capture: Bool = true) throws -> Data {
+        let broker = try tools.url(for: "disks")
+        try tools.checkBroker(broker)
+        return try runtime.run(runtime.sudo, arguments: ["--", broker.path, operation, pool] + members + extra,
+                               capture: capture)
+    }
+
+    private func inspect(_ pool: String, members: [String]) throws -> BrokerStatus {
+        try BrokerStatus(broker("status", pool: pool, members: members), pool: pool)
+    }
+
+    private func inspect(_ record: PoolRecord) throws -> BrokerStatus {
+        let status = try inspect(record.pool, members: record.members)
+        guard String(status.guid) == record.guid else {
+            throw CLIError("Die gelesene GUID stimmt nicht mit der gespeicherten GUID von \(record.pool) überein.")
+        }
+        return status
+    }
+
+    private func requireUnmounted(_ name: String) throws {
+        if let mounts = try runtime.mountedPools()[name] {
+            let paths = mounts.map(\.path).joined(separator: ", ")
+            throw CLIError("\(name) ist über FSKit eingehängt (\(paths)). " +
+                           "Hänge das Volume aus und beende den Pool-Dienst in ZFSFSKit, bevor du den Befehl wiederholst.")
+        }
+    }
+
+    func register(_ args: [String]) throws {
+        guard args.count == 5, validPool(args[0]) else {
+            throw CLIError("Aufruf: zfs-fskit register POOL UUID1 UUID2 UUID3 UUID4", status: 2)
+        }
+        try register(name: args[0], members: validatedMembers(Array(args.dropFirst())))
+    }
+
+    func registerConfig(_ args: [String]) throws {
+        guard args.count == 1 else {
+            throw CLIError("Verwende zfs-fskit register-config DATEI.", status: 2)
+        }
+        let record = try store.importRecord(from: args[0])
+        try register(name: record.pool, members: record.members, expected: record)
+    }
+
+    private func register(name: String, members: [String], expected: PoolRecord? = nil) throws {
+        do {
+            _ = try store.read(name)
+            throw CLIError("\(name) ist bereits registriert.")
+        } catch let error as FileError where error.code == ENOENT {
+            // No local registration yet. A concurrent registration still cannot be overwritten.
+        }
+        try requireUnmounted(name)
+        let sizes = try runtime.memberSizes(members)
+        let status: BrokerStatus
+        if let expected {
+            guard sizes == expected.sizes else {
+                throw CLIError("Die GPT-Partitionsgrößen stimmen nicht mit der übertragenen Datei überein.")
+            }
+            status = try inspect(expected)
+        } else {
+            status = try inspect(name, members: members)
+        }
+        guard try runtime.memberSizes(members) == sizes else {
+            throw CLIError("Die GPT-Partitionsgrößen haben sich während der Prüfung geändert.")
+        }
+        try store.write(PoolRecord(pool: name, members: members, sizes: sizes, guid: String(status.guid)))
+        print("\(name) wurde lokal registriert (GUID \(status.guid)).")
+    }
+
+    func mountInstructions(_ args: [String]) throws {
+        guard args.count == 1, validPool(args[0]) else {
+            throw CLIError("Verwende zfs-fskit mount-instructions POOL.", status: 2)
+        }
+        let name = args[0]
+        let record = try record(name)
+        let broker = try tools.url(for: "disks")
+        try tools.checkBroker(broker)
+        let host = try tools.url(for: "host")
+        let serve = (["/usr/bin/sudo", "--", broker.path, "serve", name] + record.members)
+            .map(shellArgument).joined(separator: " ")
+        let mount = [host.path, "mount", "zfs://localhost/\(name)"].map(shellArgument).joined(separator: " ")
+        print("""
+        Prüfe vor dem Start in einem Terminal den Pool.
+          zfs-fskit zpool status \(name)
+
+        Starte danach in diesem Terminal den Pool-Dienst und lasse ihn im Vordergrund laufen.
+          \(serve)
+
+        Sobald „Serving zfs://localhost/\(name)“ erscheint, hänge das Volume als normaler
+        Benutzer in einem zweiten Terminal ein. Der Befehl zeigt den Einhängepfad an.
+          \(mount)
+
+        Öffne das Volume im Finder unter Orte. Falls es dort fehlt, öffne den
+        Einhängepfad mit Cmd-Umschalt-G. Wirf das Volume vor dem Beenden aus.
+        Sobald es ausgehängt ist, beende den Dienst im ersten Terminal mit Ctrl-C
+        und warte auf den Export.
+
+        Für einen schreibgeschützten Zugriff verwende serve-ro sowie mount … ro.
+        """)
+    }
+
+    func report(_ operation: String, pool: String?) throws -> Int32 {
+        let mounted = try runtime.mountedPools()
+        let names: [String]
+        if let pool { names = [pool] }
+        else { names = try Set(store.names()).union(mounted.keys).sorted() }
+        if names.isEmpty {
+            print("Keine eingehängten oder registrierten FSKit-Pools gefunden.")
+            return 0
+        }
+        if operation == "zpool list" { print("NAME\tGUID\tHEALTH") }
+        if operation == "zfs list" { print("NAME\tUSED_BYTES\tAVAIL_BYTES\tMOUNTPOINT") }
+        var result: Int32 = 0
+        for name in names {
+            do {
+                if let mounts = mounted[name] {
+                    let locations = mounts.map(\.path).joined(separator: ", ")
+                    switch operation {
+                    case "zpool status": print("\(name) ist über FSKit eingehängt unter \(locations). Pool-Gesundheit wurde nicht geprüft.")
+                    case "zpool list": print("\(name)\t-\tNICHT GEPRÜFT (FSKit)")
+                    default:
+                        for mount in mounts {
+                            let used = mount.usage.map { String($0.used) } ?? "-"
+                            let available = mount.usage.map { String($0.available) } ?? "-"
+                            print("\(name)\t\(used)\t\(available)\t\(mount.path)")
+                        }
+                    }
+                } else {
+                    let status = try inspect(record(name))
+                    switch operation {
+                    case "zpool status": print(status.output, terminator: status.output.hasSuffix("\n") ? "" : "\n")
+                    case "zpool list": print("\(name)\t\(status.guid)\t\(status.health)")
+                    default: print("\(name)\t\(status.used)\t\(status.available)\t-")
+                    }
+                }
+            } catch {
+                result = reportError(error)
+            }
+        }
+        return result
+    }
+
+    func mutate(_ operation: String, name: String, extra: [String] = []) throws {
+        try requireUnmounted(name)
+        let record = try record(name)
+        guard try runtime.memberSizes(record.members) == record.sizes else {
+            throw CLIError("Die GPT-Partitionsgrößen stimmen nicht mit der Registrierung von \(name) überein.")
+        }
+        _ = try inspect(record)
+        try requireUnmounted(name)
+        // The broker reopens and locks the devices for this operation. Its interface
+        // cannot pin the expected GUID across the separate status and write calls.
+        _ = try broker(operation, pool: name, members: record.members, extra: extra, capture: false)
+        print(operation == "scrub" ? "Scrub für \(name) abgeschlossen." : "Snapshot \(name)@\(extra[0]) erstellt.")
+    }
+
+    private func record(_ name: String) throws -> PoolRecord {
+        do { return try store.read(name) }
+        catch let error as FileError where error.code == ENOENT {
+            throw CLIError("\(name) ist auf diesem Mac nicht registriert. Verwende zfs-fskit register oder register-config. Siehe zfs-fskit --help.")
+        }
+    }
+}
+
+private func shellArgument(_ argument: String) -> String {
+    "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+private let help = """
+ZFSFSKit-Kommandozeile für bestehende TerraMaster-Pools
+
+  zfs-fskit register POOL UUID1 UUID2 UUID3 UUID4
+  zfs-fskit register-config DATEI
+  zfs-fskit mount-instructions POOL
+  zpool status [POOL]        Pool prüfen oder aktive FSKit-Einhängung anzeigen
+  zpool list [POOL]          Pool-GUID und geprüfte Gesundheit anzeigen
+  zpool scrub POOL           Offline-Scrub ausführen und auf Abschluss warten
+  zfs list [POOL]            Wurzel-Dataset anzeigen
+  zfs snapshot POOL@NAME     Snapshot des Offline-Wurzel-Datasets erstellen
+
+Die Kurzaufrufe gibt es auch als zfs-fskit zpool … und zfs-fskit zfs … .
+Ohne POOL zeigen status und list alle registrierten oder eingehängten FSKit-Pools.
+Offline-Zugriffe können sudo abfragen. Die Registrierung liest den Pool und speichert
+seine GUID und Partitionsgrößen im Benutzerkonto. register-config prüft zusätzlich
+die GUID und Partitionsgrößen aus der übertragenen pool.json. mount-instructions zeigt die
+Terminalbefehle zum Starten des Dienstes und zum Einhängen eines registrierten Pools.
+Scrub und Snapshot vergleichen die
+GUID vor einem getrennten Schreibaufruf. Der Broker bindet diese GUID dabei nicht an
+den Schreibaufruf. Lasse die Datenträger bis zum Abschluss angeschlossen.
+
+  zfs-fskit disks …         Datenträgerbroker als aktueller Benutzer aufrufen
+  zfs-fskit pool …          Nativen Pool-Dienst aufrufen
+  zfs-fskit files …         Dateien im aktiven Pool mit ls, put oder get verwalten
+  zfs-fskit host …          ZFSFSKit öffnen oder list bzw. mount aufrufen
+
+Die Kurzaufrufe unterstützen ausschließlich die oben aufgeführten Unterbefehle.
+"""
+
+private func compatible(_ tool: String, args: [String], commands: Commands) throws -> Int32 {
+    if args.isEmpty || args == ["--help"] || args == ["-h"] || args == ["help"] {
+        print(help)
+        return 0
+    }
+    let operation = "\(tool) \(args[0])"
+    switch operation {
+    case "zpool status", "zpool list", "zfs list":
+        guard args.count == 1 || (args.count == 2 && validPool(args[1])) else { break }
+        return try commands.report(operation, pool: args.count == 2 ? args[1] : nil)
+    case "zpool scrub":
+        guard args.count == 2, validPool(args[1]) else { break }
+        try commands.mutate("scrub", name: args[1])
+        return 0
+    case "zfs snapshot":
+        guard args.count == 2 else { break }
+        let parts = args[1].split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, validPool(String(parts[0])), args[1].utf8.count < 256,
+              parts[1].range(of: #"\A[A-Za-z0-9_.: -]+\z"#, options: .regularExpression) != nil else { break }
+        try commands.mutate("snapshot", name: String(parts[0]), extra: [String(parts[1])])
+        return 0
+    default: break
+    }
+    throw CLIError("Aufruf von \(tool) ungültig oder nicht unterstützt. Siehe \(tool) --help.", status: 2)
+}
+
+private func main() throws -> Int32 {
+    guard getuid() != 0, getuid() == geteuid(), getgid() == getegid() else {
+        throw CLIError("Starte die CLI als normaler Benutzer. Für eine direkte Broker-Eskalation verwende den installierten zfs-fskit-disks-Aufruf.")
+    }
+    let executable = URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent
+    let args = Array(CommandLine.arguments.dropFirst())
+    let commands = Commands(runtime: try Runtime())
+    switch executable {
+    case "zpool", "zfs": return try compatible(executable, args: args, commands: commands)
+    case "zfs-fskit-disks", "zfs-fskit-pool", "zfs-fskit-files", "zfs-fskit-host":
+        try commands.tools.exec(String(executable.dropFirst("zfs-fskit-".count)), arguments: args)
+    default: break
+    }
+    guard let command = args.first, !["help", "-h", "--help"].contains(command) else {
+        print(help)
+        return 0
+    }
+    let tail = Array(args.dropFirst())
+    switch command {
+    case "register": try commands.register(tail)
+    case "register-config": try commands.registerConfig(tail)
+    case "mount-instructions": try commands.mountInstructions(tail)
+    case "zpool", "zfs": return try compatible(command, args: tail, commands: commands)
+    case "disks", "pool", "files", "host": try commands.tools.exec(command, arguments: tail)
+    default: throw CLIError("Unbekannter Unterbefehl. Siehe zfs-fskit --help.", status: 2)
+    }
+    return 0
+}
+
+@discardableResult
+private func reportError(_ error: Error) -> Int32 {
+    let message: String
+    let status: Int32
+    switch error {
+    case let error as CLIError:
+        message = error.message
+        status = error.status
+    case let error as FileError:
+        message = "\(error.path): \(String(cString: strerror(error.code)))"
+        status = 1
+    default:
+        message = error.localizedDescription
+        status = 1
+    }
+    FileHandle.standardError.write(Data("zfs-fskit: \(message)\n".utf8))
+    return status
+}
+
+do { exit(try main()) }
+catch { exit(reportError(error)) }
