@@ -127,6 +127,14 @@ hidden and conflicting entries, failed lookups, and a mount change during
 registration. They also check the source, path and mount type used by
 `refresh-finder`. A successful list update alone does not establish that
 Finder rendered a visible row.
+
+On macOS 27 the list API sometimes returned a second item ID for the same
+FSKit volume. The regression tests simulate this outcome and changes to
+the list or mount while refreshing. On a disposable signed FSKit mount,
+the updated host's refresh command was also exercised twice per session.
+The Finder sidebar showed a single entry after refresh on both writable
+and read-only imports. The mount identity stayed stable across host
+activation, and the original payload matched after reimport.
 Run `tests/fskit/test_menu.sh` for the menu's inventory, status and request
 logic using synthetic inputs. These tests run without launching the menu,
 executing its pool commands or accessing real devices or status files.

@@ -29,9 +29,16 @@ static NSArray<NSDictionary *> *finder_entries;
 static unsigned finder_list_requests;
 static unsigned finder_insert_requests;
 static unsigned finder_refresh_requests;
+static unsigned finder_remove_requests;
+static UInt32 finder_seed = 1;
+static UInt32 finder_next_id = 1;
 static bool finder_list_available = true;
 static bool finder_list_changed;
+static bool finder_snapshot_fails;
 static bool finder_insert_fails;
+static bool finder_insert_duplicates;
+static bool finder_remove_fails;
+static void (^finder_after_insert)(NSDictionary *item);
 
 static int
 mock_getmntinfo(struct statfs **entries, int flags)
@@ -94,15 +101,22 @@ static CFArrayRef
 mock_list_snapshot(LSSharedFileListRef list, UInt32 *seed)
 {
 	assert(list != NULL);
-	*seed = 1;
-	return (finder_entries != nil ? (CFArrayRef)CFBridgingRetain(finder_entries) : NULL);
+	*seed = finder_seed;
+	return (!finder_snapshot_fails ? (CFArrayRef)CFBridgingRetain(finder_entries) : NULL);
 }
 
 static UInt32
 mock_list_seed(LSSharedFileListRef list)
 {
 	assert(list != NULL);
-	return (finder_list_changed ? 2 : 1);
+	return (finder_seed + (finder_list_changed ? 1 : 0));
+}
+
+static UInt32
+mock_item_id(LSSharedFileListItemRef item)
+{
+	NSDictionary *entry = (__bridge NSDictionary *)item;
+	return ([entry[@"id"] unsignedIntValue]);
 }
 
 static CFStringRef
@@ -148,6 +162,8 @@ mock_list_insert(LSSharedFileListRef list, LSSharedFileListItemRef after, CFStri
 	finder_insert_requests++;
 	if (finder_insert_fails)
 		return (NULL);
+	NSDictionary *added = @{@"name": (__bridge NSString *)name, @"url": target,
+	    @"id": @(finder_next_id++)};
 	for (NSUInteger i = 0; i < finder_entries.count; i++) {
 		NSDictionary *entry = finder_entries[i];
 		NSURL *previous = entry[@"url"];
@@ -161,12 +177,36 @@ mock_list_insert(LSSharedFileListRef list, LSSharedFileListItemRef after, CFStri
 		assert(after == (i == 0 ? kLSSharedFileListItemBeforeFirst :
 		    (__bridge LSSharedFileListItemRef)finder_entries[i - 1]));
 		finder_refresh_requests++;
-		return ((LSSharedFileListItemRef)CFBridgingRetain(entry));
+		if (!finder_insert_duplicates)
+			return ((LSSharedFileListItemRef)CFBridgingRetain(entry));
+		NSMutableArray *entries = [finder_entries mutableCopy];
+		[entries insertObject:added atIndex:i];
+		finder_entries = entries;
+		finder_seed++;
+		if (finder_after_insert != nil)
+			finder_after_insert(added);
+		return ((LSSharedFileListItemRef)CFBridgingRetain(added));
 	}
 	assert(after == kLSSharedFileListItemLast);
-	NSDictionary *entry = @{@"name": (__bridge NSString *)name, @"url": target};
-	finder_entries = [finder_entries arrayByAddingObject:entry];
-	return ((LSSharedFileListItemRef)CFBridgingRetain(entry));
+	finder_entries = [finder_entries arrayByAddingObject:added];
+	finder_seed++;
+	return ((LSSharedFileListItemRef)CFBridgingRetain(added));
+}
+
+static OSStatus
+mock_list_remove(LSSharedFileListRef list, LSSharedFileListItemRef item)
+{
+	assert(list != NULL);
+	NSUInteger index = [finder_entries indexOfObjectIdenticalTo:(__bridge NSDictionary *)item];
+	assert(index != NSNotFound && finder_entries.count >= 2);
+	finder_remove_requests++;
+	if (finder_remove_fails)
+		return (paramErr);
+	NSMutableArray *entries = [finder_entries mutableCopy];
+	[entries removeObjectAtIndex:index];
+	finder_entries = entries;
+	finder_seed++;
+	return (noErr);
 }
 #pragma clang diagnostic pop
 
@@ -182,9 +222,13 @@ mock_list_insert(LSSharedFileListRef list, LSSharedFileListItemRef after, CFStri
 #define LSSharedFileListItemCopyResolvedURL mock_item_url
 #define LSSharedFileListItemCopyProperty mock_item_property
 #define LSSharedFileListItemCopyIconRef mock_item_icon
+#define LSSharedFileListItemGetID mock_item_id
+#define LSSharedFileListItemRemove mock_list_remove
 #define LSSharedFileListInsertItemURL mock_list_insert
 #include "ZFSFSKitActivator.m"
 #undef LSSharedFileListInsertItemURL
+#undef LSSharedFileListItemRemove
+#undef LSSharedFileListItemGetID
 #undef LSSharedFileListItemCopyIconRef
 #undef LSSharedFileListItemCopyProperty
 #undef LSSharedFileListItemCopyResolvedURL
@@ -720,6 +764,99 @@ check_refresh_finder_cli(void)
 	assert(finder_insert_requests == changes);
 }
 
+static void
+check_finder_duplicate_refresh(void)
+{
+	NSURL *url = [NSURL fileURLWithPath:@(fixture_path) isDirectory:YES];
+	NSDictionary *first = @{@"id": @1001, @"name": @"Unrelated"};
+	NSDictionary *old = @{@"id": @1002, @"name": @"Pool", @"url": url};
+	NSDictionary *last = @{@"id": @1003, @"name": @"Another"};
+	NSArray *original = @[first, old, last];
+	finder_entries = original;
+	mount_present = true;
+	struct statfs mounted = fixture_mount;
+	unsigned removed = finder_remove_requests;
+
+	/* macOS 27 can return a new ID at the same path on every refresh. */
+	finder_insert_duplicates = true;
+	assert(refresh_finder_cli("Pool", fixture_path) == 0);
+	removed++;
+	assert(finder_remove_requests == removed && finder_entries.count == original.count);
+	assert(finder_entries[0] == first && finder_entries[2] == last);
+	NSDictionary *replacement = finder_entries[1];
+	assert(![replacement[@"id"] isEqual:old[@"id"]] && [replacement[@"url"] isEqual:url]);
+	assert(refresh_finder_cli("Pool", fixture_path) == 0);
+	removed++;
+	assert(finder_remove_requests == removed && finder_entries.count == original.count);
+	assert(finder_entries[0] == first && finder_entries[2] == last &&
+	    ![finder_entries[1][@"id"] isEqual:replacement[@"id"]]);
+
+	finder_entries = original;
+	finder_insert_fails = true;
+	assert(!add_finder_volume(url, @"Pool", &mounted));
+	assert(finder_remove_requests == removed && finder_entries == original);
+	finder_insert_fails = false;
+
+	NSArray *races = @[
+	    ^(NSDictionary *item) {
+		    (void)item;
+		    finder_entries = original;
+		    finder_seed++;
+	    },
+	    ^(NSDictionary *item) {
+		    NSDictionary *third = @{@"id": @1004, @"name": @"Pool", @"url": item[@"url"]};
+		    finder_entries = [finder_entries arrayByAddingObject:third];
+		    finder_seed++;
+	    },
+	    ^(NSDictionary *item) {
+		    NSDictionary *hidden = @{@"id": item[@"id"], @"name": @"Pool",
+		        @"url": item[@"url"], @"hidden": @YES};
+		    finder_entries = @[first, hidden, old, last];
+		    finder_seed++;
+	    },
+	    ^(NSDictionary *item) {
+		    NSDictionary *unresolved = @{@"id": item[@"id"], @"name": @"Pool"};
+		    finder_entries = @[first, unresolved, old, last];
+		    finder_seed++;
+	    },
+	    ^(NSDictionary *item) {
+		    finder_entries = @[last, item, old, first];
+		    finder_seed++;
+	    },
+	    ^(NSDictionary *item) {
+		    (void)item;
+		    finder_list_changed = true;
+	    },
+	    ^(NSDictionary *item) {
+		    (void)item;
+		    finder_snapshot_fails = true;
+	    },
+	    ^(NSDictionary *item) {
+		    (void)item;
+		    fixture_mount.f_fsid.val[1]++;
+	    },
+	];
+	for (void (^interfere)(NSDictionary *) in races) {
+		finder_entries = original;
+		finder_after_insert = interfere;
+		assert(!add_finder_volume(url, @"Pool", &mounted));
+		assert(finder_remove_requests == removed &&
+		    [finder_entries indexOfObjectIdenticalTo:old] != NSNotFound);
+		finder_list_changed = false;
+		finder_snapshot_fails = false;
+		fixture_mount = mounted;
+	}
+	finder_after_insert = nil;
+
+	finder_entries = original;
+	finder_remove_fails = true;
+	assert(!add_finder_volume(url, @"Pool", &mounted));
+	assert(finder_remove_requests == removed + 1 &&
+	    [finder_entries indexOfObjectIdenticalTo:old] != NSNotFound);
+	finder_remove_fails = false;
+	finder_insert_duplicates = false;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -736,6 +873,7 @@ main(int argc, char **argv)
 		check_unmount_fallback();
 		check_finder_locations();
 		check_refresh_finder_cli();
+		check_finder_duplicate_refresh();
 		puts("FSKit activator validation, mocked mount lifecycle and Finder locations passed");
 		return (0);
 	}

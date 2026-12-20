@@ -333,6 +333,76 @@ finder_item_visible(LSSharedFileListItemRef item)
 	return (visible);
 }
 
+typedef NS_ENUM(NSUInteger, FinderMatch) {
+	FinderUnrelated, FinderExactVisible, FinderConflict
+};
+
+static FinderMatch
+finder_item_match(LSSharedFileListItemRef item, NSString *pool, NSString *targetPath)
+{
+	NSString *name = CFBridgingRelease(LSSharedFileListItemCopyDisplayName(item));
+	NSURL *existing = CFBridgingRelease(LSSharedFileListItemCopyResolvedURL(item,
+	    kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes, NULL));
+	BOOL local = existing.isFileURL && (existing.host.length == 0 ||
+	    [existing.host caseInsensitiveCompare:@"localhost"] == NSOrderedSame);
+	NSString *path = existing.isFileURL ? existing.path : nil;
+	BOOL sameName = name != nil && [name caseInsensitiveCompare:pool] == NSOrderedSame;
+	BOOL samePath = path != nil && [path caseInsensitiveCompare:targetPath] == NSOrderedSame;
+	[existing stopAccessingSecurityScopedResource];
+	if (!sameName && !samePath)
+		return (FinderUnrelated);
+	if (local && [name isEqualToString:pool] && [path isEqualToString:targetPath] &&
+	    finder_item_visible(item))
+		return (FinderExactVisible);
+	return (FinderConflict);
+}
+
+static BOOL
+remove_replaced_finder_item(LSSharedFileListRef list, CFArrayRef before, UInt32 oldID,
+    UInt32 newID, NSURL *target, NSString *pool, const struct statfs *entry)
+{
+	UInt32 seed;
+	CFArrayRef snapshot = LSSharedFileListCopySnapshot(list, &seed);
+	if (snapshot == NULL)
+		return (NO);
+	CFIndex count = CFArrayGetCount(snapshot);
+	CFIndex previousCount = CFArrayGetCount(before);
+	BOOL consistent = count == previousCount + 1;
+	CFIndex previousIndex = 0;
+	BOOL sawNew = NO;
+	LSSharedFileListItemRef previous = NULL;
+	NSString *targetPath = target.path;
+	/* Confirm that the only list change is the new entry. Both entries must
+	 * still be visible matches. */
+	for (CFIndex i = 0; consistent && i < count; i++) {
+		LSSharedFileListItemRef item = (LSSharedFileListItemRef)CFArrayGetValueAtIndex(snapshot, i);
+		UInt32 identifier = LSSharedFileListItemGetID(item);
+		FinderMatch match = finder_item_match(item, pool, targetPath);
+		if (identifier == newID) {
+			consistent = !sawNew && match == FinderExactVisible;
+			sawNew = YES;
+			continue;
+		}
+		if (previousIndex >= previousCount || identifier != LSSharedFileListItemGetID(
+		    (LSSharedFileListItemRef)CFArrayGetValueAtIndex(before, previousIndex))) {
+			consistent = NO;
+			break;
+		}
+		previousIndex++;
+		if (identifier == oldID) {
+			consistent = previous == NULL && match == FinderExactVisible;
+			previous = item;
+		} else {
+			consistent = match == FinderUnrelated;
+		}
+	}
+	BOOL removed = consistent && previousIndex == previousCount && previous != NULL && sawNew &&
+	    matches_mount_point(target, entry) && LSSharedFileListGetSeedValue(list) == seed &&
+	    LSSharedFileListItemRemove(list, previous) == noErr;
+	CFRelease(snapshot);
+	return (removed);
+}
+
 static BOOL
 add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
 {
@@ -359,21 +429,10 @@ add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
 		LSSharedFileListItemRef after = kLSSharedFileListItemLast;
 		for (CFIndex i = 0; i < CFArrayGetCount(snapshot); i++) {
 			LSSharedFileListItemRef item = (LSSharedFileListItemRef)CFArrayGetValueAtIndex(snapshot, i);
-			NSString *name = CFBridgingRelease(LSSharedFileListItemCopyDisplayName(item));
-			NSURL *existing = CFBridgingRelease(LSSharedFileListItemCopyResolvedURL(item,
-			    kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes, NULL));
-			BOOL local = existing.isFileURL && (existing.host.length == 0 ||
-			    [existing.host caseInsensitiveCompare:@"localhost"] == NSOrderedSame);
-			NSString *path = existing.isFileURL ? existing.path : nil;
-			BOOL sameName = name != nil && [name caseInsensitiveCompare:pool] == NSOrderedSame;
-			BOOL samePath = path != nil && [path caseInsensitiveCompare:targetPath] == NSOrderedSame;
-			[existing stopAccessingSecurityScopedResource];
-			if (!sameName && !samePath)
+			FinderMatch match = finder_item_match(item, pool, targetPath);
+			if (match == FinderUnrelated)
 				continue;
-			/* A name or path collision blocks any change unless there is
-			 * exactly one visible, exact match. */
-			if (refresh != NULL || !local || ![name isEqualToString:pool] ||
-			    ![path isEqualToString:targetPath] || !finder_item_visible(item)) {
+			if (refresh != NULL || match != FinderExactVisible) {
 				blocked = YES;
 				break;
 			}
@@ -382,14 +441,16 @@ add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
 			    (LSSharedFileListItemRef)CFArrayGetValueAtIndex(snapshot, i - 1);
 		}
 		if (!blocked) {
+			UInt32 oldID = refresh != NULL ? LSSharedFileListItemGetID(refresh) : 0;
 			IconRef icon = refresh != NULL ? LSSharedFileListItemCopyIconRef(refresh) : NULL;
-			/* The API updates an existing item in place at its assigned
-			 * position. Keep the existing entry if the update fails. */
 			if (matches_mount_point(target, entry) && LSSharedFileListGetSeedValue(list) == seed) {
 				LSSharedFileListItemRef item = LSSharedFileListInsertItemURL(list, after,
 				    (__bridge CFStringRef)pool, icon, (__bridge CFURLRef)target, NULL, NULL);
 				if (item != NULL) {
-					updated = YES;
+					/* A remounted FSKit volume may get a new item ID. */
+					UInt32 newID = LSSharedFileListItemGetID(item);
+					updated = refresh == NULL || oldID == newID ||
+					    remove_replaced_finder_item(list, snapshot, oldID, newID, target, pool, entry);
 					CFRelease(item);
 				}
 			}
