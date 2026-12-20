@@ -7,7 +7,7 @@
 
 /* Private, local protocol. Both peers must use the same build and ABI.
  * No pointers, file paths, ioctls, packed nvlists or device descriptors. */
-#define FSR_VERSION 0x5a460003u
+#define FSR_VERSION 0x5a460004u
 #define FSR_MAX_LINK 1024u
 #define FSR_MAX_IO (256u * 1024u)
 enum fsr_op {

@@ -1,7 +1,7 @@
 # FSKit verification on Apple Silicon
 
 The development build ran on arm64 macOS 27.2.1 using the macOS 27.3 SDK.
-The suite uses disposable 128 MiB regular files on APFS. It needs no system
+The suite uses disposable 96 MiB and 128 MiB regular files on APFS. It needs no system
 mount, raw device access, kext, root privileges or signing identity.
 
 Run `./scripts/fskit-build.sh` and `make check-fskit` at the repository root.
@@ -16,6 +16,12 @@ The second command creates fresh data under `.local-build/` on each run.
 | [Callback unit tests](test_frontend.m) | Passed | Read-only enforcement, invalid URLs, partial I/O, handle lifetime, injected sync failures, forced deactivation |
 | [Transport](test_remote.c) | Passed | Peer session, protocol bounds, stale handles, 524,307 bytes verified across replacement and subsequent recovery |
 | [Volume integration](test_volume.m) | Passed | Objective-C probe, load, activate, create, write, read, remove and unload against the running pool service |
+| [Fixed-size images](test_sized.py) | Passed | Allocation and rollback, unchanged digests across read-only import, service drain, replacement and recovery |
+| [File CLI](test_sized.py) | Passed | Multi-chunk transfer across restart, digest check, collision and invalid-path handling, read-only download |
+| [Activator](test_activator.m) | Passed | Selection, helper arguments and mocked mount lifecycle including busy unmount |
+| [SSD selection](test_ssds.py) | Passed | Synthetic APFS inventory, volume identity, physical separation, file permissions and explicit private socket |
+| [Local wrapper](test_local.py) | Passed | Private configuration, client and service arguments, directory permissions and simulated socket handling |
+| [Packaging](test_package.sh) | Passed | Simulated profiles, ad-hoc code signatures, relocated application and helper I/O |
 
 A separate restart check ended the foreground service abruptly after the
 client had synchronized and exited. A new process on a fresh socket imported
@@ -28,6 +34,7 @@ during a resilver or durability of unsynchronized writes.
 The callback tests invoke FSKit directly. The live test supplies the task
 options and mutable buffer in process. There was no signed ExtensionKit
 installation, App Group sandbox validation, kernel-managed item receipt,
-Finder mount, physical SSD test or independent OpenZFS compatibility test.
+Finder mount or independent OpenZFS compatibility test. The automated suite
+uses no physical SSDs as targets.
 The SDK reports deprecated FSKit Operations protocols. The build retains
 them for the existing block-resource client. This is a development result.

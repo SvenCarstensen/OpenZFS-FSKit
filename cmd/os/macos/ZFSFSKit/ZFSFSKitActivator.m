@@ -1,115 +1,1014 @@
-/*
- * ZFSFSKitActivator.m — FSKit module diagnostic / host-app binary for ZFSFSKit.
- *
- * FSKit extensions (ExtensionKit, com.apple.fskit.fsmodule) are NOT System
- * Extensions; OSSystemExtensionManager does not apply to them.  The enabled/
- * disabled state lives in the ExtensionKit extension database and is managed
- * via pluginkit(1) and/or System Settings → Privacy & Security → Extensions.
- *
- * This binary:
- *  - "mount zfs://localhost/<pool> [ro]": requests a mount under /Volumes
- *  - "list"    : calls FSClient to show all installed FSKit modules + enabled state
- *  - (default) : same as list
- *
- * It also serves as the CFBundleExecutable of /Applications/ZFSFSKit.app so
- * that lsd/LaunchServices will scan the bundle for embedded extensions.
- *
- * Build:
- *   clang -fobjc-arc -framework Foundation -framework FSKit \
- *         -o ZFSFSKitActivator \
- *         cmd/os/macos/ZFSFSKit/ZFSFSKitActivator.m
- */
+// SPDX-License-Identifier: CDDL-1.0
 
-#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <FSKit/FSKit.h>
+#import <Security/SecTask.h>
+#include <errno.h>
 #include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 
-static int
-mount_pool(FSClient *client, const char *address, BOOL readOnly)
+#ifndef FSKIT_APP_GROUP
+#define FSKIT_APP_GROUP "group.org.openzfsonosx.fskit"
+#endif
+
+static NSString *const defaultModuleID = @"org.openzfsonosx.filesystems.zfs.fsext";
+static NSString *const mountEntitlement = @"com.apple.developer.fskit.mount";
+static NSString *const appGroup = @FSKIT_APP_GROUP;
+static const NSUInteger imageCount = 4;
+static const NSUInteger logLimit = 4096;
+
+static NSString *
+module_id(NSBundle *bundle)
+{
+	NSString *identifier = bundle.bundleIdentifier;
+	return (identifier != nil ? [identifier stringByAppendingString:@".fsext"] :
+	    defaultModuleID);
+}
+
+static NSURL *
+helper_url(NSBundle *bundle)
+{
+	return ([bundle.bundleURL URLByAppendingPathComponent:
+	    @"Contents/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-pool"]);
+}
+
+static BOOL
+valid_pool(NSString *pool)
+{
+	const char *bytes = pool.UTF8String;
+	NSUInteger length = [pool lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+	/* Match pool_namecheck() for names sent to the service. */
+	return (bytes != NULL && length > 0 && length < 240 &&
+	    ((*bytes >= 'a' && *bytes <= 'z') || (*bytes >= 'A' && *bytes <= 'Z')) &&
+	    strspn(bytes, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	    "0123456789-_.: ") == length &&
+	    ![@[@"mirror", @"raidz", @"draid"] containsObject:pool]);
+}
+
+static NSString *
+pool_in_url(NSURL *url)
+{
+	if (url == nil || [url.absoluteString rangeOfString:@"zfs://localhost/"
+	    options:NSAnchoredSearch | NSCaseInsensitiveSearch].location != 0)
+		return (nil);
+	NSURLComponents *parts = [NSURLComponents componentsWithURL:url
+	    resolvingAgainstBaseURL:NO];
+	if (parts.query != nil || parts.fragment != nil || ![parts.path hasPrefix:@"/"])
+		return (nil);
+	NSString *pool = [parts.path substringFromIndex:1];
+	return (valid_pool(pool) ? pool : nil);
+}
+
+static NSURL *
+resource_url(NSString *pool)
+{
+	if (!valid_pool(pool))
+		return (nil);
+	NSURLComponents *parts = [[NSURLComponents alloc] init];
+	parts.scheme = @"zfs";
+	parts.host = @"localhost";
+	parts.path = [@"/" stringByAppendingString:pool];
+	return (parts.URL);
+}
+
+static NSString *
+validate_image_files(NSArray<NSURL *> *urls, BOOL readOnly, NSArray<NSString *> **paths)
+{
+	NSMutableArray<NSString *> *list = paths != NULL ?
+	    [NSMutableArray arrayWithCapacity:urls.count] : nil;
+	struct stat files[4];
+	for (NSUInteger i = 0; i < urls.count; i++) {
+		NSURL *url = urls[i];
+		NSString *label = url.path ?: url.absoluteString;
+		const char *file = url.isFileURL ? url.fileSystemRepresentation : NULL;
+		if (file == NULL || file[0] != '/' ||
+		    lstat(file, &files[i]) != 0 || !S_ISREG(files[i].st_mode)) {
+			return ([NSString stringWithFormat:@"%@ must be an existing regular image file.",
+			    label ?: @"Each selection"]);
+		}
+		if (access(file, readOnly ? R_OK : R_OK | W_OK) != 0) {
+			int error = errno;
+			return ([NSString stringWithFormat:@"Cannot %@ %@. %@",
+			    readOnly ? @"read" : @"read and write", label, @(strerror(error))]);
+		}
+		for (NSUInteger j = 0; j < i; j++) {
+			if (files[i].st_dev == files[j].st_dev && files[i].st_ino == files[j].st_ino)
+				return ([NSString stringWithFormat:@"This image is already selected. %@", label]);
+		}
+		if (files[i].st_nlink != 1 || files[i].st_uid != geteuid() || (files[i].st_mode & 077)) {
+			return ([NSString stringWithFormat:@"%@ must be owned by your account, "
+			    "have one link and grant access only to its owner.", label]);
+		}
+		[list addObject:url.path];
+	}
+	if (paths != NULL)
+		*paths = list;
+	return (nil);
+}
+
+static NSString *
+validate_images(NSArray<NSURL *> *urls, BOOL readOnly, NSArray<NSString *> **paths)
+{
+	if (urls.count != imageCount)
+		return (@"Choose four existing image files.");
+	return (validate_image_files(urls, readOnly, paths));
+}
+
+static NSString *
+add_image_batch(NSArray<NSURL *> *selected, NSArray<NSURL *> *batch, NSArray<NSURL *> **result)
+{
+	if (batch.count == 0)
+		return (@"Choose an existing image file to add.");
+	if (selected.count + batch.count > imageCount)
+		return (@"The pool accepts four image files. Choose only the remaining files.");
+	NSArray<NSURL *> *combined = [selected arrayByAddingObjectsFromArray:batch];
+	NSString *problem = validate_image_files(combined, YES, NULL);
+	if (problem == nil)
+		*result = combined;
+	return (problem);
+}
+
+static NSDictionary<NSString *, NSString *> *
+helper_environment(void)
+{
+	/* The helper must use its signed App Group. Also avoid inheriting
+	 * libzpool tunables, search paths and loader overrides from the shell. */
+	return (@{@"PATH": @"/usr/bin:/bin:/usr/sbin:/sbin", @"LC_ALL": @"C"});
+}
+
+static NSArray<NSString *> *
+helper_arguments(NSString *pool, NSArray<NSString *> *paths, BOOL readOnly)
+{
+	return ([@[readOnly ? @"serve-ro" : @"serve", pool] arrayByAddingObjectsFromArray:paths]);
+}
+
+static NSString *
+configuration_error(void)
+{
+	SecTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
+	if (task == NULL)
+		return (@"macOS could not read this app’s signing entitlements.");
+	id mount = CFBridgingRelease(SecTaskCopyValueForEntitlement(task,
+	    (__bridge CFStringRef)mountEntitlement, NULL));
+	id groups = CFBridgingRelease(SecTaskCopyValueForEntitlement(task,
+	    CFSTR("com.apple.security.application-groups"), NULL));
+	CFRelease(task);
+	if (![mount isEqual:@YES]) {
+		return (@"Use a developer-signed build whose profile authorizes the "
+		    "com.apple.developer.fskit.mount entitlement.");
+	}
+	if (![groups isKindOfClass:NSArray.class] || ![groups containsObject:appGroup]) {
+		return ([NSString stringWithFormat:@"Sign the app, its extension and its pool "
+		    "helper for the same App Group (%@).", appGroup]);
+	}
+	NSURL *group = [[NSFileManager defaultManager]
+	    containerURLForSecurityApplicationGroupIdentifier:appGroup];
+	if (!group.isFileURL)
+		return (@"macOS did not grant access to the configured App Group.");
+	NSURL *socket = [group URLByAppendingPathComponent:@"zfs/s"];
+	const char *path = socket.fileSystemRepresentation;
+	if (path == NULL || strlen(path) >= sizeof (((struct sockaddr_un *)0)->sun_path))
+		return (@"The App Group socket path is too long for macOS.");
+	if (![[NSFileManager defaultManager] isExecutableFileAtPath:helper_url(NSBundle.mainBundle).path])
+		return (@"The pool helper is missing. Use the complete OpenZFS FSKit app bundle.");
+	return (nil);
+}
+
+static BOOL
+mount_available(void)
+{
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+	if (@available(macOS 27.0, *))
+		return (YES);
+#endif
+	return (NO);
+}
+
+static void
+request_mount(FSClient *client, NSURL *url, BOOL readOnly,
+    void (^completion)(NSURL *, NSError *))
 {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
 	if (@available(macOS 27.0, *)) {
-		NSString *string = [NSString stringWithUTF8String:address];
-		NSURL *url = string != nil ? [NSURL URLWithString:string] : nil;
-		if (url == nil || url.scheme == nil ||
-		    [url.scheme caseInsensitiveCompare:@"zfs"] != NSOrderedSame) {
-			fprintf(stderr, "Invalid ZFS resource URL\n");
-			return (1);
-		}
 		FSGenericURLResource *resource = [[FSGenericURLResource alloc] initWithURL:url];
 		NSArray<NSString *> *options = readOnly ? @[@"-o", @"ro"] : @[];
-		dispatch_semaphore_t done = dispatch_semaphore_create(0);
-		__block int status = 1;
 		[client mountSingleVolumeForResource:resource
-		    bundleID:@"org.openzfsonosx.filesystems.zfs.fsext" options:options
-		    completionHandler:^(NSURL *path, NSError *error) {
-			if (error != nil)
-				fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
-			else if (path != nil) {
-				printf("%s\n", path.fileSystemRepresentation);
-				status = 0;
-			}
-			dispatch_semaphore_signal(done);
-		}];
-		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-		return (status);
+		    bundleID:module_id(NSBundle.mainBundle) options:options
+		    completionHandler:completion];
+		return;
 	}
+#else
+	(void)client;
+	(void)url;
+	(void)readOnly;
 #endif
-	fprintf(stderr, "Mounting a URL with this command requires macOS 27 or later.\n");
-	return (1);
+	completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil]);
 }
 
+static NSURL *
+mount_path(NSURL *url)
+{
+	NSArray<NSString *> *parts = url.pathComponents;
+	if (!url.isFileURL || url.host.length || parts.count != 3 ||
+	    ![parts[1] isEqualToString:@"Volumes"] ||
+	    [@[@".", @".."] containsObject:parts[2]])
+		return (nil);
+	return ([NSURL fileURLWithPath:[NSString pathWithComponents:parts] isDirectory:YES]);
+}
+
+static BOOL
+same_mount(fsid_t lhs, fsid_t rhs)
+{
+	return (lhs.val[0] == rhs.val[0] && lhs.val[1] == rhs.val[1]);
+}
+
+static BOOL
+is_pool_mount(struct statfs *entry, NSString *pool)
+{
+	if ((entry->f_flags & MNT_ROOTFS) || !(entry->f_flags_ext & MNT_EXT_FSKIT))
+		return (NO);
+	NSString *source = @(entry->f_mntfromname);
+	if ([source containsString:@"://"])
+		return ([pool_in_url([NSURL URLWithString:source]) isEqualToString:pool]);
+	return (!strcmp(entry->f_fstypename, "zfs") && [source isEqualToString:pool]);
+}
+
+/* The mount table provides a stable identity across external rename events.
+ * Do not interpret a table lookup failure as a completed unmount. */
+static int
+find_mount(NSURL *url, NSString *pool, const fsid_t *identity, struct statfs *result)
+{
+	struct statfs *entries = NULL;
+	int count = getmntinfo_r_np(&entries, MNT_NOWAIT);
+	if (count <= 0) {
+		int error = errno ?: EIO;
+		free(entries);
+		return (error);
+	}
+	int error = ENOENT;
+	for (int i = 0; i < count; i++) {
+		struct statfs entry = entries[i];
+		if (identity != NULL ? !same_mount(entry.f_fsid, *identity) :
+		    strcmp(entry.f_mntonname, url.fileSystemRepresentation) != 0)
+			continue;
+		if (!is_pool_mount(&entry, pool)) {
+			error = EPERM;
+			continue;
+		}
+		*result = entry;
+		error = 0;
+		break;
+	}
+	free(entries);
+	return (error);
+}
+
+/* Read one line from the specific helper instance after it has started
+ * listening on the App Group socket. Output may be split across reads. */
+static BOOL
+read_helper_output(NSMutableData *partial, NSData *data, NSString *expected,
+    NSString **lastLine)
+{
+	[partial appendData:data];
+	BOOL ready = NO;
+	while (partial.length != 0) {
+		const char *bytes = partial.bytes;
+		const char *newline = memchr(bytes, '\n', partial.length);
+		if (newline == NULL)
+			break;
+		NSUInteger length = (NSUInteger)(newline - bytes);
+		if (length > 0 && length <= logLimit) {
+			NSString *line = [[NSString alloc] initWithBytes:bytes length:length
+			    encoding:NSUTF8StringEncoding];
+			if (line != nil) {
+				*lastLine = line;
+				ready |= [line isEqualToString:expected];
+			}
+		}
+		[partial replaceBytesInRange:NSMakeRange(0, length + 1) withBytes:NULL length:0];
+	}
+	/* Keep an invalid prefix so a long line's tail cannot look like readiness. */
+	if (partial.length > logLimit)
+		[partial setLength:logLimit + 1];
+	return (ready);
+}
+
+/* FSClient completion handlers are asynchronous. Pump the main run loop in
+ * the command-line modes so completions can be delivered on the main queue. */
+static int
+wait_for_cli(dispatch_block_t operation, int (^result)(void))
+{
+	operation();
+	while (result() < 0)
+		[[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
+	return (result());
+}
+
+static int
+mount_cli(const char *address, BOOL readOnly)
+{
+	NSString *string = [NSString stringWithUTF8String:address];
+	NSURL *url = string != nil ? [NSURL URLWithString:string encodingInvalidCharacters:NO] : nil;
+	if (!pool_in_url(url)) {
+		fprintf(stderr, "Invalid ZFS resource URL. Expected zfs://localhost/<pool>.\n");
+		return (1);
+	}
+	if (!mount_available()) {
+		fprintf(stderr, "Mounting a URL requires macOS 27 or later.\n");
+		return (1);
+	}
+	if (geteuid() == 0 || geteuid() != getuid()) {
+		fprintf(stderr, "Mount as an ordinary user.\n");
+		return (1);
+	}
+	FSClient *client = FSClient.sharedInstance;
+	if (client == nil) {
+		fprintf(stderr, "The macOS FSKit service is unavailable.\n");
+		return (1);
+	}
+	__block int status = -1;
+	return (wait_for_cli(^{
+		request_mount(client, url, readOnly, ^(NSURL *path, NSError *error) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				if (error != nil)
+					fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
+				else if (path.isFileURL)
+					printf("%s\n", path.fileSystemRepresentation);
+				else
+					fprintf(stderr, "FSKit did not return a mount path.\n");
+				status = error == nil && path.isFileURL ? 0 : 1;
+			});
+		});
+	}, ^int { return (status); }));
+}
+
+static int
+list_cli(FSClient *client)
+{
+	if (client == nil) {
+		fprintf(stderr, "The macOS FSKit service is unavailable.\n");
+		return (1);
+	}
+	__block int status = -1;
+	return (wait_for_cli(^{
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC),
+		    dispatch_get_main_queue(), ^{
+			if (status == -1) {
+				fprintf(stderr, "Timed out reading FSKit extensions.\n");
+				status = 1;
+			}
+		});
+		[client fetchInstalledExtensionsWithCompletionHandler:
+		    ^(NSArray<FSModuleIdentity *> *modules, NSError *error) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				if (error != nil) {
+					fprintf(stderr, "fetchInstalledExtensions failed: %s\n",
+					    error.localizedDescription.UTF8String);
+				} else if (modules.count == 0) {
+					puts("No FSKit modules found.");
+				} else {
+					printf("Installed FSKit modules (%lu):\n",
+					    (unsigned long)modules.count);
+					for (FSModuleIdentity *module in modules) {
+						printf("  [%s] %s\n        %s\n",
+						    module.isEnabled ? "ENABLED " : "DISABLED",
+						    module.bundleIdentifier.UTF8String,
+						    module.url.absoluteString.UTF8String);
+					}
+				}
+				status = error == nil ? 0 : 1;
+			});
+		}];
+	}, ^int { return (status); }));
+}
+
+/* All window and session state is accessed on the main thread. */
+typedef NS_ENUM(NSUInteger, HostState) {
+	HostIdle, HostChecking, HostStarting, HostMounting, HostMounted,
+	HostUnmounting, HostStopping
+};
+
+@interface ZFSHost : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate>
+@end
+
+@implementation ZFSHost {
+	NSWindow *_window;
+	NSTextField *_poolField;
+	NSTextField *_imageCountLabel;
+	NSStackView *_imagePaths;
+	NSTextField *_statusLabel;
+	NSButton *_choose;
+	NSButton *_clearImages;
+	NSButton *_readOnly;
+	NSButton *_mount;
+	NSButton *_reveal;
+	NSButton *_unmount;
+	NSProgressIndicator *_progress;
+	NSArray<NSURL *> *_images;
+	HostState _state;
+	NSTask *_task;
+	NSFileHandle *_output;
+	NSMutableData *_partial;
+	NSString *_lastLine;
+	NSString *_stopMessage;
+	NSString *_pool;
+	NSURL *_mountURL;
+	NSTimer *_mountWatch;
+	fsid_t _mountID;
+	BOOL _hasMountID;
+	BOOL _helperExited;
+	BOOL _outputEnded;
+	BOOL _quitRequested;
+	BOOL _supported;
+	NSUInteger _requestNumber;
+}
+
+- (void)updateControls
+{
+	BOOL idle = _state == HostIdle;
+	_choose.enabled = idle && _supported && _images.count < imageCount;
+	_clearImages.enabled = idle && _supported && _images.count > 0;
+	_poolField.enabled = idle && _supported;
+	_readOnly.enabled = idle && _supported;
+	_mount.enabled = idle && _supported && _images.count == imageCount &&
+	    valid_pool(_poolField.stringValue);
+	_reveal.enabled = _state == HostMounted && _hasMountID && _mountURL != nil;
+	_unmount.enabled = _reveal.enabled;
+	BOOL busy = !idle && _state != HostMounted;
+	if (busy)
+		[_progress startAnimation:nil];
+	else
+		[_progress stopAnimation:nil];
+}
+
+- (void)updateImageSelection
+{
+	_imageCountLabel.stringValue = [NSString stringWithFormat:@"%lu of %lu images selected",
+	    (unsigned long)_images.count, (unsigned long)imageCount];
+	for (NSView *row in _imagePaths.arrangedSubviews) {
+		[_imagePaths removeArrangedSubview:row];
+		[row removeFromSuperview];
+	}
+	for (NSURL *image in _images) {
+		NSTextField *row = [NSTextField labelWithString:image.path];
+		row.lineBreakMode = NSLineBreakByTruncatingMiddle;
+		row.usesSingleLineMode = YES;
+		row.selectable = YES;
+		row.toolTip = image.path;
+		[_imagePaths addArrangedSubview:row];
+		[row.widthAnchor constraintEqualToAnchor:_imagePaths.widthAnchor].active = YES;
+	}
+}
+
+- (void)setState:(HostState)state status:(NSString *)status
+{
+	_state = state;
+	_statusLabel.stringValue = status;
+	[self updateControls];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification
+{
+	(void)notification;
+	[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+	NSMenu *main = [[NSMenu alloc] init];
+	NSMenuItem *app = [[NSMenuItem alloc] init];
+	[main addItem:app];
+	app.submenu = [[NSMenu alloc] initWithTitle:@"OpenZFS FSKit"];
+	[app.submenu addItemWithTitle:@"Quit OpenZFS FSKit" action:@selector(terminate:)
+	    keyEquivalent:@"q"];
+	NSApp.mainMenu = main;
+
+	_window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 680, 390)
+	    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+	    NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
+	_window.title = @"OpenZFS FSKit";
+	_window.delegate = self;
+	_window.releasedWhenClosed = NO;
+	[_window center];
+
+	_poolField = [NSTextField textFieldWithString:@""];
+	_poolField.placeholderString = @"Name of the existing pool";
+	_poolField.delegate = self;
+	_choose = [NSButton buttonWithTitle:@"Add Image Files…" target:self action:@selector(chooseImages:)];
+	_clearImages = [NSButton buttonWithTitle:@"Clear Selection" target:self action:@selector(clearImages:)];
+	_imageCountLabel = [NSTextField labelWithString:@""];
+	_imageCountLabel.textColor = NSColor.secondaryLabelColor;
+	_imagePaths = [NSStackView stackViewWithViews:@[]];
+	_imagePaths.orientation = NSUserInterfaceLayoutOrientationVertical;
+	_imagePaths.alignment = NSLayoutAttributeLeading;
+	_imagePaths.spacing = 4;
+	_readOnly = [NSButton checkboxWithTitle:@"Read-only" target:nil action:NULL];
+	_readOnly.state = NSControlStateValueOn;
+	_mount = [NSButton buttonWithTitle:@"Mount" target:self action:@selector(mount:)];
+	_reveal = [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(reveal:)];
+	_unmount = [NSButton buttonWithTitle:@"Unmount" target:self action:@selector(unmount:)];
+	_mount.keyEquivalent = @"\r";
+	_statusLabel = [NSTextField wrappingLabelWithString:@""];
+	_statusLabel.maximumNumberOfLines = 5;
+	_statusLabel.selectable = YES;
+	_progress = [[NSProgressIndicator alloc] init];
+	_progress.style = NSProgressIndicatorStyleSpinning;
+	_progress.controlSize = NSControlSizeSmall;
+	_progress.displayedWhenStopped = NO;
+
+	NSStackView *selection = [NSStackView stackViewWithViews:@[_choose, _clearImages, _imageCountLabel]];
+	selection.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+	selection.alignment = NSLayoutAttributeCenterY;
+	selection.spacing = 10;
+	NSStackView *buttons = [NSStackView stackViewWithViews:@[_mount, _reveal, _unmount, _progress]];
+	buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+	buttons.alignment = NSLayoutAttributeCenterY;
+	buttons.spacing = 10;
+	NSStackView *stack = [NSStackView stackViewWithViews:@[
+	    [NSTextField labelWithString:@"Pool name"], _poolField, selection,
+	    _imagePaths, _readOnly, buttons, _statusLabel]];
+	stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+	stack.alignment = NSLayoutAttributeLeading;
+	stack.spacing = 12;
+	stack.translatesAutoresizingMaskIntoConstraints = NO;
+	NSView *content = _window.contentView;
+	[content addSubview:stack];
+	[NSLayoutConstraint activateConstraints:@[
+	    [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:24],
+	    [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-24],
+	    [stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:24],
+	    [_poolField.widthAnchor constraintEqualToConstant:310],
+	    [_imagePaths.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+	    [_statusLabel.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+	    [_progress.widthAnchor constraintEqualToConstant:16]]];
+
+	_supported = mount_available() && geteuid() != 0 && getuid() == geteuid();
+	NSString *status = _supported ? @"Add the pool’s four images from their folders or volumes." :
+	    @"Mounting image pools requires macOS 27 or later and a standard user session.";
+	[self updateImageSelection];
+	[self setState:HostIdle status:status];
+	[_window makeKeyAndOrderFront:nil];
+	[NSApp activate];
+}
+
+- (void)controlTextDidChange:(NSNotification *)notification
+{
+	(void)notification;
+	[self updateControls];
+}
+
+- (void)chooseImages:(id)sender
+{
+	(void)sender;
+	if (_state != HostIdle || !_supported || _images.count >= imageCount)
+		return;
+	NSUInteger remaining = imageCount - _images.count;
+	NSOpenPanel *panel = [NSOpenPanel openPanel];
+	panel.prompt = @"Add";
+	panel.message = remaining == 1 ? @"Choose the last image file for this pool." :
+	    [NSString stringWithFormat:@"Choose up to %lu images. You can add files from other locations afterward.",
+	    (unsigned long)remaining];
+	panel.canChooseFiles = YES;
+	panel.canChooseDirectories = NO;
+	panel.allowsMultipleSelection = remaining > 1;
+	panel.resolvesAliases = NO;
+	[panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
+		if (result == NSModalResponseOK)
+			[self addImages:panel.URLs];
+	}];
+}
+
+- (void)addImages:(NSArray<NSURL *> *)batch
+{
+	if (_state != HostIdle || !_supported)
+		return;
+	NSArray<NSURL *> *selected = _images ?: @[];
+	NSUInteger request = ++_requestNumber;
+	[self setState:HostChecking status:@"Checking the selected image files…"];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSArray<NSURL *> *combined = nil;
+		NSString *problem = add_image_batch(selected, batch, &combined);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (self->_state != HostChecking || request != self->_requestNumber)
+				return;
+			if (problem != nil) {
+				[self setState:HostIdle status:problem];
+				return;
+			}
+			self->_images = combined;
+			[self updateImageSelection];
+			NSString *status = combined.count != imageCount ? @"Add the remaining image files." : @"";
+			[self setState:HostIdle status:status];
+		});
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
+	    dispatch_get_main_queue(), ^{
+		if (self->_state == HostChecking && request == self->_requestNumber)
+			[self setState:HostIdle status:@"Timed out checking the selected image files."];
+	});
+}
+
+- (void)clearImages:(id)sender
+{
+	(void)sender;
+	if (_state != HostIdle || !_supported)
+		return;
+	_images = nil;
+	[self updateImageSelection];
+	[self setState:HostIdle status:@"Add the pool’s four images from their folders or volumes."];
+}
+
+- (void)mount:(id)sender
+{
+	(void)sender;
+	if (_state != HostIdle || !_supported)
+		return;
+	NSString *pool = _poolField.stringValue;
+	NSURL *resource = resource_url(pool);
+	if (resource == nil || _images.count != imageCount) {
+		_statusLabel.stringValue = @"Enter a valid pool name and select its four image files.";
+		return;
+	}
+	if (_readOnly.state != NSControlStateValueOn) {
+		NSAlert *alert = [[NSAlert alloc] init];
+		alert.messageText = @"Mount with write access?";
+		alert.informativeText = @"ZFS and applications using the volume can change the four image files.";
+		[alert addButtonWithTitle:@"Mount with Write Access"];
+		[alert addButtonWithTitle:@"Cancel"];
+		[alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse answer) {
+			if (answer == NSAlertFirstButtonReturn)
+				[self prepareMount:resource pool:pool readOnly:NO];
+		}];
+		return;
+	}
+	[self prepareMount:resource pool:pool readOnly:YES];
+}
+
+- (void)prepareMount:(NSURL *)resource pool:(NSString *)pool readOnly:(BOOL)readOnly
+{
+	if (_state != HostIdle)
+		return;
+	[self setState:HostChecking status:@"Checking app signing and the selected files…"];
+	NSUInteger request = ++_requestNumber;
+	NSArray<NSURL *> *images = _images;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSArray<NSString *> *paths = nil;
+		NSString *problem = validate_images(images, readOnly, &paths) ?: configuration_error();
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (self->_state != HostChecking || request != self->_requestNumber)
+				return;
+			if (problem != nil) {
+				[self setState:HostIdle status:problem];
+				return;
+			}
+			[self checkExtensionFor:resource pool:pool paths:paths readOnly:readOnly];
+		});
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
+	    dispatch_get_main_queue(), ^{
+		if (self->_state == HostChecking && request == self->_requestNumber)
+			[self setState:HostIdle status:@"Timed out checking the images or FSKit extension."];
+	});
+}
+
+- (void)checkExtensionFor:(NSURL *)resource pool:(NSString *)pool
+                    paths:(NSArray<NSString *> *)paths readOnly:(BOOL)readOnly
+{
+	FSClient *client = FSClient.sharedInstance;
+	if (client == nil) {
+		[self setState:HostIdle status:@"The macOS FSKit service is unavailable."];
+		return;
+	}
+	NSUInteger request = _requestNumber;
+	[client fetchInstalledExtensionsWithCompletionHandler:
+	    ^(NSArray<FSModuleIdentity *> *modules, NSError *error) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (self->_state != HostChecking || request != self->_requestNumber)
+				return;
+			if (error != nil) {
+				[self setState:HostIdle status:[NSString stringWithFormat:
+				    @"Could not check the FSKit extension. %@", error.localizedDescription]];
+				return;
+			}
+			NSString *identifier = module_id(NSBundle.mainBundle);
+			for (FSModuleIdentity *module in modules) {
+				if (module.isEnabled && [module.bundleIdentifier isEqualToString:identifier]) {
+					[self startHelperFor:resource pool:pool paths:paths readOnly:readOnly];
+					return;
+				}
+			}
+			[self setState:HostIdle status:@"Enable OpenZFS Filesystem Extension in "
+			    "System Settings → General → Login Items & Extensions → File System Extensions."];
+		});
+	}];
+}
+
+- (void)startHelperFor:(NSURL *)resource pool:(NSString *)pool
+                 paths:(NSArray<NSString *> *)paths readOnly:(BOOL)readOnly
+{
+	NSTask *task = [[NSTask alloc] init];
+	task.executableURL = helper_url(NSBundle.mainBundle);
+	task.arguments = helper_arguments(pool, paths, readOnly);
+	task.environment = helper_environment();
+	task.currentDirectoryURL = [NSURL fileURLWithPath:@"/" isDirectory:YES];
+	NSPipe *pipe = [NSPipe pipe];
+	task.standardOutput = pipe;
+	task.standardError = pipe;
+	task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+	__weak ZFSHost *weakSelf = self;
+	task.terminationHandler = ^(NSTask *exited) {
+		dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf helperExited:exited]; });
+	};
+	NSError *error = nil;
+	if (![task launchAndReturnError:&error]) {
+		[self setState:HostIdle status:[NSString stringWithFormat:
+		    @"Could not start the pool helper. %@", error.localizedDescription]];
+		return;
+	}
+	[pipe.fileHandleForWriting closeFile];
+	_task = task;
+	_pool = pool;
+	_output = pipe.fileHandleForReading;
+	_partial = [NSMutableData data];
+	_lastLine = nil;
+	_helperExited = NO;
+	_outputEnded = NO;
+	[self setState:HostStarting status:@"Importing the pool…"];
+	NSString *expected = [@"Serving zfs://localhost/" stringByAppendingString:pool];
+	_output.readabilityHandler = ^(NSFileHandle *handle) {
+		NSData *data = handle.availableData;
+		if (data.length == 0)
+			handle.readabilityHandler = nil;
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[weakSelf helperOutput:data handle:handle expected:expected resource:resource readOnly:readOnly];
+		});
+	};
+	NSUInteger request = _requestNumber;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC),
+	    dispatch_get_main_queue(), ^{
+		if (self->_state == HostStarting && request == self->_requestNumber)
+			[self stopHelperWithStatus:@"The pool helper did not become ready in time."];
+	});
+}
+
+- (void)helperOutput:(NSData *)data handle:(NSFileHandle *)handle
+            expected:(NSString *)expected resource:(NSURL *)resource readOnly:(BOOL)readOnly
+{
+	if (handle != _output)
+		return;
+	if (!data.length) {
+		_outputEnded = YES;
+		[self finishHelperIfExited];
+		return;
+	}
+	NSString *last = _lastLine;
+	BOOL ready = read_helper_output(_partial, data, expected, &last);
+	_lastLine = last;
+	if (_state != HostStarting || !ready || !_task.running)
+		return;
+	[self setState:HostMounting status:@"Mounting through FSKit…"];
+	NSUInteger request = _requestNumber;
+	request_mount(FSClient.sharedInstance, resource, readOnly, ^(NSURL *path, NSError *error) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self mountCompleted:path error:error];
+		});
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC),
+	    dispatch_get_main_queue(), ^{
+		if (self->_state == HostMounting && request == self->_requestNumber)
+			self->_statusLabel.stringValue = @"Waiting for FSKit to report the result. "
+			    "The pool helper is still available while the mount is pending.";
+	});
+}
+
+- (void)mountCompleted:(NSURL *)path error:(NSError *)error
+{
+	if (_state != HostMounting)
+		return;
+	if (error != nil && path == nil) {
+		[self stopHelperWithStatus:[NSString stringWithFormat:
+		    @"FSKit could not mount the pool. %@", error.localizedDescription]];
+		return;
+	}
+	_mountURL = mount_path(path);
+	[self setState:HostMounted status:@"Waiting to verify the mount point reported by FSKit…"];
+	[self refreshMount:nil];
+	if (_state == HostMounted && _mountURL != nil) {
+		_mountWatch = [NSTimer scheduledTimerWithTimeInterval:2 target:self
+		    selector:@selector(refreshMount:) userInfo:nil repeats:YES];
+		NSUInteger request = _requestNumber;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC),
+		    dispatch_get_main_queue(), ^{
+			if (self->_state == HostMounted && !self->_hasMountID && request == self->_requestNumber)
+				self->_statusLabel.stringValue = @"The FSKit mount point could not be verified. "
+				    "The pool helper is still available for the volume.";
+		});
+	}
+	if (_mountURL == nil && _state == HostMounted)
+		_statusLabel.stringValue = @"FSKit did not return a usable mount point. "
+		    "The pool helper is still available for the volume.";
+}
+
+- (void)refreshMount:(NSTimer *)timer
+{
+	(void)timer;
+	if (_state != HostMounted || _mountURL == nil)
+		return;
+	struct statfs entry;
+	int error = find_mount(_mountURL, _pool, _hasMountID ? &_mountID : NULL, &entry);
+	if (error == ENOENT && _hasMountID) {
+		[self stopHelperWithStatus:@"Volume unmounted."];
+		return;
+	}
+	if (error != 0)
+		return;
+	NSURL *url = mount_path([NSURL fileURLWithFileSystemRepresentation:entry.f_mntonname
+	    isDirectory:YES relativeToURL:nil]);
+	if (url == nil)
+		return;
+	if (!_hasMountID || ![url isEqual:_mountURL]) {
+		_mountID = entry.f_fsid;
+		_hasMountID = YES;
+		_mountURL = url;
+		_statusLabel.stringValue = [NSString stringWithFormat:@"Mounted at %@", url.path];
+		[self updateControls];
+	}
+}
+
+- (void)reveal:(id)sender
+{
+	(void)sender;
+	[self refreshMount:nil];
+	if (_state != HostMounted || !_hasMountID || _mountURL == nil)
+		return;
+	if (![NSWorkspace.sharedWorkspace openURL:_mountURL])
+		_statusLabel.stringValue = @"Finder could not open the volume.";
+}
+
+- (void)unmount:(id)sender
+{
+	(void)sender;
+	if (_state != HostMounted || !_hasMountID || _mountURL == nil)
+		return;
+	[self setState:HostUnmounting status:@"Unmounting the volume…"];
+	NSURL *path = _mountURL;
+	NSString *pool = _pool;
+	fsid_t identity = _mountID;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		struct statfs entry;
+		int error = find_mount(path, pool, &identity, &entry);
+		if (error == 0) {
+			NSURL *url = mount_path([NSURL fileURLWithFileSystemRepresentation:entry.f_mntonname
+			    isDirectory:YES relativeToURL:nil]);
+			struct statfs current;
+			if (url == nil)
+				error = EPERM;
+			else if (statfs(url.fileSystemRepresentation, &current) != 0 ||
+			    !same_mount(identity, current.f_fsid))
+				error = EAGAIN;
+			else if (unmount(url.fileSystemRepresentation, MNT_NOFOLLOW | MNT_NOBLOCK) != 0) {
+				error = errno;
+				if (error == ENOENT)
+					error = EAGAIN;
+			}
+		}
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (error == 0 || error == ENOENT) {
+				[self stopHelperWithStatus:@"Volume unmounted."];
+			} else {
+				NSString *hint = error == EBUSY ? @" Close files on the volume and try again." : @"";
+				[self setState:HostMounted status:[NSString stringWithFormat:
+				    @"Could not unmount the volume. %@.%@", @(strerror(error)), hint]];
+				[self completeQuit:NO];
+			}
+		});
+	});
+}
+
+- (void)stopHelperWithStatus:(NSString *)status
+{
+	[_mountWatch invalidate];
+	_mountWatch = nil;
+	_hasMountID = NO;
+	_mountURL = nil;
+	_stopMessage = status;
+	[self setState:HostStopping status:@"Waiting for the pool helper to export the pool…"];
+	if (_task.running)
+		[_task terminate];
+	else if (_task == nil) {
+		[self setState:HostIdle status:status];
+		[self completeQuit:YES];
+		return;
+	}
+	NSUInteger request = _requestNumber;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC),
+	    dispatch_get_main_queue(), ^{
+		if (self->_state == HostStopping && request == self->_requestNumber)
+			self->_statusLabel.stringValue = @"Waiting for the pool helper to finish. "
+			    "It remains available while a volume is using it.";
+	});
+	[self finishHelperIfExited];
+}
+
+- (void)helperExited:(NSTask *)task
+{
+	if (task != _task)
+		return;
+	_helperExited = YES;
+	[self finishHelperIfExited];
+}
+
+- (void)finishHelperIfExited
+{
+	if (!_helperExited || !_outputEnded || _task == nil)
+		return;
+	BOOL stopping = _state == HostStopping;
+	int exitStatus = _task.terminationStatus;
+	NSString *last = _lastLine;
+	NSString *detail = last != nil && ![last hasPrefix:@"Serving zfs://localhost/"] ? last :
+	    [NSString stringWithFormat:@"Exit status %d.", exitStatus];
+	[_output closeFile];
+	_output = nil;
+	_task = nil;
+	if (stopping) {
+		NSString *result = exitStatus == 0 ? _stopMessage : [NSString stringWithFormat:
+		    @"%@ The pool helper reported an error. %@", _stopMessage, detail];
+		_stopMessage = nil;
+		[self setState:HostIdle status:result];
+		[self completeQuit:exitStatus == 0];
+	} else if (_state == HostStarting) {
+		[self setState:HostIdle status:[NSString stringWithFormat:
+		    @"The pool helper exited before it was ready. %@", detail]];
+	} else {
+		_statusLabel.stringValue = [NSString stringWithFormat:
+		    @"The pool helper exited unexpectedly. %@", detail];
+	}
+}
+
+- (void)completeQuit:(BOOL)allow
+{
+	if (_quitRequested) {
+		_quitRequested = NO;
+		[NSApp replyToApplicationShouldTerminate:allow];
+	}
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)application
+{
+	(void)application;
+	switch (_state) {
+	case HostIdle:
+	case HostChecking:
+		return (NSTerminateNow);
+	case HostStarting:
+		_quitRequested = YES;
+		[self stopHelperWithStatus:@"Pool helper stopped."];
+		return (NSTerminateLater);
+	case HostMounting:
+		_statusLabel.stringValue = @"Wait for FSKit to finish mounting before quitting.";
+		return (NSTerminateCancel);
+	case HostMounted:
+		if (!_hasMountID) {
+			_statusLabel.stringValue = @"The mount point could not be verified. The pool helper "
+			    "is still available for the volume.";
+			return (NSTerminateCancel);
+		}
+		_quitRequested = YES;
+		[self unmount:nil];
+		return (NSTerminateLater);
+	case HostUnmounting:
+	case HostStopping:
+		_quitRequested = YES;
+		return (NSTerminateLater);
+	}
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)window
+{
+	(void)window;
+	[NSApp terminate:nil];
+	return (NO);
+}
+@end
+
+#ifndef ZFS_FSKIT_ACTIVATOR_TESTING
 int
 main(int argc, char *argv[])
 {
 	@autoreleasepool {
-		FSClient *client = [FSClient sharedInstance];
-		if (!client) {
-			fprintf(stderr, "FSClient.sharedInstance returned nil — "
-			    "is FSKit available on this OS?\n");
-			return (1);
+		if (argc == 1) {
+			NSApplication *app = NSApplication.sharedApplication;
+			__attribute__((objc_precise_lifetime)) ZFSHost *host = [[ZFSHost alloc] init];
+			app.delegate = host;
+			[app run];
+			return (0);
 		}
-
-		if (argc > 1 && strcmp(argv[1], "mount") == 0) {
-			if (argc == 3 || (argc == 4 && strcmp(argv[3], "ro") == 0))
-				return (mount_pool(client, argv[2], argc == 4));
-			fprintf(stderr, "Usage: %s mount zfs://localhost/<pool> [ro]\n", argv[0]);
-			return (1);
-		}
-
-		dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-		__block int rc = 0;
-
-		[client fetchInstalledExtensionsWithCompletionHandler:
-		    ^(NSArray<FSModuleIdentity *> *modules, NSError *error) {
-			if (error) {
-				fprintf(stderr, "fetchInstalledExtensions failed: %s\n",
-				    error.localizedDescription.UTF8String);
-				rc = 1;
-			} else if (!modules || modules.count == 0) {
-				printf("No FSKit modules found.\n");
-				printf("  Check: sudo pluginkit -v -m -p "
-				    "com.apple.fskit.fsmodule\n");
-			} else {
-				printf("Installed FSKit modules (%lu):\n",
-				    (unsigned long)modules.count);
-				for (FSModuleIdentity *m in modules) {
-					printf("  [%s] %s\n        %s\n",
-					    m.isEnabled ? "ENABLED " : "DISABLED",
-					    m.bundleIdentifier.UTF8String,
-					    m.url.absoluteString.UTF8String);
-				}
-				printf("\nTo enable a disabled module:\n");
-				printf("  sudo pluginkit -e use -i "
-				    "<bundleIdentifier>\n");
-				printf("  sudo launchctl kickstart -k "
-				    "system/com.apple.filesystems.fskitd\n");
-			}
-			dispatch_semaphore_signal(sem);
-		}];
-
-		dispatch_semaphore_wait(sem,
-		    dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
-		return (rc);
+		if (argc == 2 && !strcmp(argv[1], "list"))
+			return (list_cli(FSClient.sharedInstance));
+		if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "ro"))) &&
+		    !strcmp(argv[1], "mount"))
+			return (mount_cli(argv[2], argc == 4));
+		fprintf(stderr, "Usage: %s [list | mount zfs://localhost/<pool> [ro]]\n", argv[0]);
+		return (1);
 	}
 }
+#endif

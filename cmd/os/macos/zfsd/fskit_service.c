@@ -21,6 +21,7 @@
 #include "fskit_rpc.h"
 
 static volatile sig_atomic_t stopping;
+static bool read_only;
 
 static void
 terminate_service(int signo)
@@ -87,7 +88,7 @@ release_handle(const char *pool, struct handle **slot)
 {
 	zfs_item_attrs_t attr;
 	int err = zfs_fskit_getattr(pool, (*slot)->id, &attr);
-	if (!err && !attr.nlink)
+	if (!err && !read_only && !attr.nlink)
 		err = zfs_fskit_reclaim(pool, (*slot)->id);
 	if (!err)
 		forget(slot);
@@ -97,6 +98,23 @@ release_handle(const char *pool, struct handle **slot)
 static int
 dispatch_request(const char *pool, fsr_request_t *q, fsr_reply_t *p, void *data)
 {
+	if (read_only) {
+		switch (q->op) {
+		case FSR_ROOT:
+		case FSR_GETATTR:
+		case FSR_STATFS:
+		case FSR_LOOKUP:
+		case FSR_READDIR:
+		case FSR_READ:
+		case FSR_READLINK:
+		case FSR_RECLAIM:
+			break;
+		case FSR_SYNC:
+			return (0);
+		default:
+			return (EROFS);
+		}
+	}
 	uint64_t *v = p->value;
 	struct handle **slot = handle_slot(q->obj);
 	bool directory = *slot && (*slot)->directory;
@@ -258,10 +276,12 @@ handshake(int fd, const char *pool, uint64_t guid, bool busy)
 		p.error = ENOENT;
 	else if (q.op == FSR_OPEN && q.value != guid)
 		p.error = ESTALE;
-	else if (q.op == FSR_OPEN && busy)
+	else if (stopping || (q.op == FSR_OPEN && busy))
 		p.error = EBUSY;
-	else
+	else {
 		p.value[0] = guid;
+		p.value[1] = read_only;
+	}
 	if (fsr_send(fd, &p, sizeof (p)) || p.error || q.op != FSR_OPEN)
 		return (-1);
 	return (fd);
@@ -282,7 +302,7 @@ disconnect_volume(int fd, const char *pool)
 			}
 		}
 	}
-	return (err ? err : zfs_fskit_sync(pool));
+	return (err || read_only ? err : zfs_fskit_sync(pool));
 }
 
 static int
@@ -314,7 +334,13 @@ serve(const char *pool, uint64_t guid)
 	}
 	printf("Serving zfs://localhost/%s\n", pool);
 	fflush(stdout);
-	while (!stopping) {
+	/* Keep serving an existing mount until its last handle is released.
+	 * A stop request closes admission before exporting the pool. */
+	while (!stopping || fds[1].fd >= 0) {
+		if (stopping && fds[0].fd >= 0) {
+			close(server);
+			server = fds[0].fd = -1;
+		}
 		if (poll(fds, 2, 250) < 0) {
 			if (errno == EINTR)
 				continue;
@@ -327,7 +353,7 @@ serve(const char *pool, uint64_t guid)
 			if (err)
 				break;
 		}
-		if (fds[0].revents) {
+		if (fds[0].revents && !stopping) {
 			int fd = accept(server, NULL, NULL);
 			if (fd < 0) {
 				if (errno == EINTR)
@@ -347,7 +373,8 @@ out:
 		if (!err)
 			err = close_err;
 	}
-	close(server);
+	if (server >= 0)
+		close(server);
 	if (!lstat(un.sun_path, &current) && S_ISSOCK(current.st_mode) &&
 	    current.st_dev == bound.st_dev && current.st_ino == bound.st_ino)
 		unlink(un.sun_path);
@@ -394,6 +421,10 @@ show_vdev(nvlist_t *node, int level)
 	    "UNHEALTHY", (unsigned long long)vs->vs_read_errors,
 	    (unsigned long long)vs->vs_write_errors,
 	    (unsigned long long)vs->vs_checksum_errors);
+	uint64_t ashift;
+	if (level == 2 && !nvlist_lookup_uint64(node, ZPOOL_CONFIG_ASHIFT,
+	    &ashift))
+		printf("    ashift=%llu\n", (unsigned long long)ashift);
 	if (!level && !nvlist_lookup_uint64_array(node, ZPOOL_CONFIG_SCAN_STATS,
 	    &values, &n) && n * sizeof (*values) >= sizeof (pool_scan_stat_t)) {
 		const pool_scan_stat_t *scan = (const pool_scan_stat_t *)values;
@@ -419,7 +450,8 @@ show_vdev(nvlist_t *node, int level)
 }
 
 static int
-run(const char *op, const char *pool, const char *const *paths, char **extra)
+run(const char *op, const char *pool, const char *const *paths, char **extra,
+    uint64_t bytes)
 {
 	int err;
 	uint64_t guid;
@@ -437,6 +469,9 @@ run(const char *op, const char *pool, const char *const *paths, char **extra)
 		}
 		if (missing != 1)
 			return (EINVAL);
+		if (bytes)
+			return (fskit_pool_recover_sized(pool, survivors, extra[0],
+			    bytes));
 		err = create_image(extra[0]);
 		return (err ? err : fskit_pool_recover(pool, survivors, extra[0]));
 	}
@@ -453,10 +488,16 @@ run(const char *op, const char *pool, const char *const *paths, char **extra)
 				if (!strcmp(paths[i], paths[j]))
 					return (EEXIST);
 		}
-		for (int i = 0; i < FSKIT_POOL_VDEVS; i++)
-			if ((err = create_image(paths[i])))
-				return (err);
-		err = fskit_pool_create(pool, paths);
+		if (bytes) {
+			err = fskit_pool_create_sized(pool, paths, bytes);
+		} else {
+			for (int i = 0; i < FSKIT_POOL_VDEVS; i++)
+				if ((err = create_image(paths[i])))
+					return (err);
+			err = fskit_pool_create(pool, paths);
+		}
+	} else if (read_only) {
+		err = fskit_pool_import_readonly(pool, paths);
 	} else {
 		err = fskit_pool_import(pool, paths);
 	}
@@ -475,6 +516,13 @@ run(const char *op, const char *pool, const char *const *paths, char **extra)
 			printf("%s guid=%llu RAIDZ1\n", pool, (unsigned long long)guid);
 			err = show_vdev(root, 0);
 		}
+		uint64_t avail, used, free_objs, used_objs;
+		if (!err)
+			err = zfs_fskit_statfs(pool, &avail, &used, &free_objs,
+			    &used_objs);
+		if (!err)
+			printf("dataset available_bytes=%llu used_bytes=%llu\n",
+			    (unsigned long long)avail, (unsigned long long)used);
 		nvlist_free(config);
 	} else if (!err && !strcmp(op, "snapshot")) {
 		err = fskit_pool_snapshot(pool, extra[0]);
@@ -483,10 +531,10 @@ run(const char *op, const char *pool, const char *const *paths, char **extra)
 		if (!err)
 			err = fskit_pool_wait(pool, ZPOOL_WAIT_SCRUB);
 	} else if (!err && !strcmp(op, "replace")) {
-		err = create_image(extra[1]);
+		err = bytes ? 0 : create_image(extra[1]);
 		if (!err)
-			err = fskit_pool_replace(pool, paths[extra[0][0] - '1'],
-			    extra[1]);
+			err = fskit_pool_replace_sized(pool, paths[extra[0][0] - '1'],
+			    extra[1], bytes);
 		if (!err)
 			err = fskit_pool_wait(pool, ZPOOL_WAIT_RESILVER);
 	}
@@ -502,21 +550,42 @@ main(int argc, char **argv)
 		fprintf(stderr, "Run as an ordinary user.\n");
 		return (1);
 	}
-	if (argc < 7 ||
-	    !((argc == 7 && (!strcmp(argv[1], "create") ||
-	    !strcmp(argv[1], "serve") || !strcmp(argv[1], "status") ||
-	    !strcmp(argv[1], "scrub"))) ||
-	    (argc == 8 && (!strcmp(argv[1], "snapshot") ||
-	    !strcmp(argv[1], "recover"))) ||
-	    (argc == 9 && !strcmp(argv[1], "replace") && strlen(argv[7]) == 1 &&
+	const char *op = argc > 1 ? argv[1] : "";
+	uint64_t bytes = 0;
+	read_only = !strcmp(op, "serve-ro") || !strcmp(op, "status");
+	if (!strcmp(op, "serve-ro"))
+		op = "serve";
+	if (!strcmp(op, "create-sized") || !strcmp(op, "replace-sized") ||
+	    !strcmp(op, "recover-sized")) {
+		const char *size = argv[argc - 1];
+		errno = 0;
+		unsigned long long mib = strtoull(size, NULL, 10);
+		if (!*size || strspn(size, "0123456789") != strlen(size) ||
+		    errno || mib < 64 || mib > (INT64_MAX >> 20)) {
+			fprintf(stderr, "Expected a decimal size in MiB (at least 64)\n");
+			return (2);
+		}
+		bytes = (uint64_t)mib << 20;
+		op = !strcmp(op, "create-sized") ? "create" :
+		    !strcmp(op, "replace-sized") ? "replace" : "recover";
+		argc--;
+	}
+	if (!((argc == 7 && (!strcmp(op, "create") ||
+	    !strcmp(op, "serve") || !strcmp(op, "status") ||
+	    !strcmp(op, "scrub"))) ||
+	    (argc == 8 && (!strcmp(op, "snapshot") ||
+	    !strcmp(op, "recover"))) ||
+	    (argc == 9 && !strcmp(op, "replace") && strlen(argv[7]) == 1 &&
 	    argv[7][0] >= '1' && argv[7][0] <= '4'))) {
-		fprintf(stderr, "usage: %s <create|serve|status|scrub|snapshot|"
-		    "replace|recover> POOL IMAGE1 IMAGE2 IMAGE3 IMAGE4 "
-		    "[SNAP | SLOT NEW | NEW]\n",
+		fprintf(stderr, "usage: %s <create|serve|serve-ro|status|scrub|"
+		    "snapshot|replace|recover> POOL IMAGE1 IMAGE2 IMAGE3 IMAGE4 "
+		    "[SNAP | SLOT NEW | NEW]\n"
+		    "Append -sized to create, replace or recover and supply the "
+		    "size in MiB as the final argument for reserved images.\n",
 		    argv[0]);
 		return (2);
 	}
-	if (!strcmp(argv[1], "serve")) {
+	if (!strcmp(op, "serve")) {
 		struct sigaction sa = { .sa_handler = terminate_service };
 		sigemptyset(&sa.sa_mask);
 		if (sigaction(SIGTERM, &sa, NULL) || sigaction(SIGINT, &sa, NULL))
@@ -524,7 +593,8 @@ main(int argc, char **argv)
 	}
 	int err = fskit_pool_init();
 	if (!err) {
-		err = run(argv[1], argv[2], (const char *const *)&argv[3], argv + 7);
+		err = run(op, argv[2], (const char *const *)&argv[3], argv + 7,
+		    bytes);
 		fskit_pool_fini();
 	}
 	if (err)

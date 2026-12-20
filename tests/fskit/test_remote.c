@@ -21,6 +21,110 @@
 static const char pool[] = "fskit_lab";
 static unsigned char expected[2 * FSR_MAX_IO + 19], got[sizeof (expected)];
 
+#define SMOKE_NAME_PREFIX ".fskit-smoke-"
+#define SMOKE_SUFFIX_LENGTH 32
+#define SMOKE_HEADER_PREFIX "OpenZFS FSKit RPC smoke test\n"
+#define SMOKE_HEADER_LENGTH (sizeof (SMOKE_HEADER_PREFIX) + SMOKE_SUFFIX_LENGTH)
+#define SMOKE_BODY_LENGTH (8u * 1024 * 1024)
+#define SMOKE_CHUNK_LENGTH (64u * 1024)
+#define SMOKE_LENGTH (SMOKE_HEADER_LENGTH + SMOKE_BODY_LENGTH)
+
+static void
+transfer_smoke_chunk(zfs_fskit_remote_t *r, uint64_t obj, off_t offset,
+    const void *payload, size_t length, bool write)
+{
+	size_t actual;
+	if (write) {
+		EXPECT(zfs_fskit_remote_write(r, obj, offset, length, payload,
+		    &actual), 0);
+		REQUIRE(actual == length);
+	} else {
+		unsigned char contents[SMOKE_CHUNK_LENGTH];
+		EXPECT(zfs_fskit_remote_read(r, obj, offset, length, contents,
+		    &actual), 0);
+		REQUIRE(actual == length && !memcmp(contents, payload, length));
+	}
+}
+
+static void
+transfer_smoke_file(zfs_fskit_remote_t *r, uint64_t obj, const char *suffix,
+    bool write)
+{
+	char header[SMOKE_HEADER_LENGTH + 1];
+	(void) snprintf(header, sizeof (header), "%s%s\n",
+	    SMOKE_HEADER_PREFIX, suffix);
+	transfer_smoke_chunk(r, obj, 0, header, SMOKE_HEADER_LENGTH, write);
+
+	/* Seed a fixed 64-bit linear congruential generator from the suffix. */
+	uint64_t state = 0;
+	for (const char *p = suffix; *p; p++)
+		state = state * 31 + (unsigned char)*p;
+
+	unsigned char chunk[SMOKE_CHUNK_LENGTH];
+	for (size_t offset = SMOKE_HEADER_LENGTH; offset < SMOKE_LENGTH;
+	    offset += sizeof (chunk)) {
+		for (size_t i = 0; i < sizeof (chunk); i++) {
+			state = state * UINT64_C(6364136223846793005) +
+			    UINT64_C(1442695040888963407);
+			chunk[i] = (unsigned char)(state >> 56);
+		}
+		transfer_smoke_chunk(r, obj, offset, chunk, sizeof (chunk), write);
+	}
+
+	if (!write) {
+		unsigned char extra;
+		size_t actual;
+		EXPECT(zfs_fskit_remote_read(r, obj, SMOKE_LENGTH, sizeof (extra),
+		    &extra, &actual), 0);
+		REQUIRE(actual == 0);
+	}
+}
+
+static int
+test_smoke(const char *mode, const char *target_pool, const char *suffix)
+{
+	if (strlen(suffix) != SMOKE_SUFFIX_LENGTH ||
+	    strspn(suffix, "0123456789abcdef") != SMOKE_SUFFIX_LENGTH) {
+		fprintf(stderr, "UNIQUE_SUFFIX must be 32 lowercase hexadecimal "
+		    "characters\n");
+		return (2);
+	}
+
+	char name[sizeof (SMOKE_NAME_PREFIX) + SMOKE_SUFFIX_LENGTH];
+	(void) snprintf(name, sizeof (name), "%s%s", SMOKE_NAME_PREFIX, suffix);
+	uint64_t guid, root, obj;
+	zfs_fskit_remote_t *r;
+	EXPECT(zfs_fskit_remote_probe(target_pool, &guid), 0);
+	EXPECT(zfs_fskit_remote_open(target_pool, guid, &r), 0);
+	EXPECT(zfs_fskit_remote_root_obj(r, &root), 0);
+
+	bool write = !strcmp(mode, "--smoke-write");
+	if (write) {
+		/* FSR_CREATE atomically rejects an existing name with EEXIST. */
+		EXPECT(zfs_fskit_remote_create(r, root, name, S_IFREG | 0600,
+		    getuid(), getgid(), &obj), 0);
+	} else {
+		zfs_item_attrs_t attr;
+		EXPECT(zfs_fskit_remote_lookup(r, root, name, &obj), 0);
+		EXPECT(zfs_fskit_remote_getattr(r, obj, &attr), 0);
+		REQUIRE(S_ISREG(attr.mode) && attr.size == SMOKE_LENGTH);
+	}
+	transfer_smoke_file(r, obj, suffix, write);
+
+	if (write) {
+		EXPECT(zfs_fskit_remote_sync(r), 0);
+	} else if (!strcmp(mode, "--smoke-remove")) {
+		EXPECT(zfs_fskit_remote_unlink(r, root, name, obj, false), 0);
+		EXPECT(zfs_fskit_remote_reclaim(r, obj), 0);
+		EXPECT(zfs_fskit_remote_sync(r), 0);
+		EXPECT(zfs_fskit_remote_lookup(r, root, name, &obj), ENOENT);
+	}
+	zfs_fskit_remote_close(r);
+	printf("remote %s OK (%s/%s, %zu bytes)\n", mode + 2, target_pool,
+	    name, SMOKE_LENGTH);
+	return (0);
+}
+
 /* Distinguish invalid versions, handshake framing, and overlong I/O on
  * a valid, authenticated connection. No payload follows the oversized write. */
 static void
@@ -54,7 +158,18 @@ test_handshake(uint64_t guid)
 int
 main(int argc, char **argv)
 {
-	REQUIRE(argc == 2);
+	if (argc == 4 && (!strcmp(argv[1], "--smoke-write") ||
+	    !strcmp(argv[1], "--smoke-verify") ||
+	    !strcmp(argv[1], "--smoke-remove")))
+		return (test_smoke(argv[1], argv[2], argv[3]));
+	if (argc != 2 || (strcmp(argv[1], "write") &&
+	    strcmp(argv[1], "verify") && strcmp(argv[1], "readonly"))) {
+		fprintf(stderr, "usage: %s <write|verify|readonly>\n"
+		    "       %s <--smoke-write|--smoke-verify|--smoke-remove> "
+		    "POOL UNIQUE_SUFFIX\n", argv[0], argv[0]);
+		return (2);
+	}
+	bool read_only = !strcmp(argv[1], "readonly");
 	uint64_t guid, root, obj, dir, a, b, c, d;
 	size_t actual;
 	zfs_fskit_remote_t *r, *other;
@@ -67,6 +182,7 @@ main(int argc, char **argv)
 	EXPECT(zfs_fskit_remote_open(pool, guid ^ 1, &r), ESTALE);
 	EXPECT(zfs_fskit_remote_open(pool, guid, &r), 0);
 	EXPECT(zfs_fskit_remote_open(pool, guid, &other), EBUSY);
+	REQUIRE(zfs_fskit_remote_readonly(r) == read_only);
 	EXPECT(zfs_fskit_remote_statfs(r, &a, &b, &c, &d), 0);
 	REQUIRE(a && b && c && d);
 	EXPECT(zfs_fskit_remote_getattr(r, 1, &attr), ESTALE);
@@ -112,10 +228,26 @@ main(int argc, char **argv)
 		EXPECT(zfs_fskit_remote_getattr(r, dir, &attr), ESTALE);
 		EXPECT(zfs_fskit_remote_reclaim(r, obj), 0);
 		EXPECT(zfs_fskit_remote_getattr(r, obj, &attr), ESTALE);
-	} else {
-		REQUIRE(!strcmp(argv[1], "verify"));
 	}
 	EXPECT(zfs_fskit_remote_lookup(r, root, "data", &obj), 0);
+	if (read_only) {
+		EXPECT(zfs_fskit_remote_create(r, root, "denied", S_IFREG | 0600,
+		    getuid(), getgid(), &a), EROFS);
+		EXPECT(zfs_fskit_remote_write(r, obj, 0, 1, expected, &actual),
+		    EROFS);
+		EXPECT(zfs_fskit_remote_truncate(r, obj, 0), EROFS);
+		EXPECT(zfs_fskit_remote_unlink(r, root, "data", obj, false), EROFS);
+		EXPECT(zfs_fskit_remote_link(r, obj, root, "denied"), EROFS);
+		EXPECT(zfs_fskit_remote_symlink(r, root, "denied", "data",
+		    getuid(), getgid(), &a), EROFS);
+		EXPECT(zfs_fskit_remote_rename(r, root, "data", obj, root, "denied",
+		    0, false), EROFS);
+		if (getenv("FSKIT_TEST_DRAIN")) {
+			puts("Ready to drain");
+			fflush(stdout);
+			REQUIRE(getchar() == 'G');
+		}
+	}
 	EXPECT(zfs_fskit_remote_readdir_next(r, root, 0, &ent, &attr), 0);
 	REQUIRE(!strcmp(ent.name, "data") && ent.obj_id == obj);
 	REQUIRE(attr.size == sizeof (expected) && attr.uid == getuid());

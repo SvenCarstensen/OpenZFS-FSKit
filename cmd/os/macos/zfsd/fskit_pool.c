@@ -25,6 +25,7 @@ typedef struct fskit_pool_file {
 	dev_t device;
 	ino_t inode;
 	boolean_t vdev_open;
+	boolean_t read_only;
 } fskit_pool_file_t;
 
 /* A directory can never be admitted to the file descriptor registry. */
@@ -40,6 +41,7 @@ static size_t replaced;
 static char pool_name[ZFS_MAX_DATASET_NAME_LEN];
 static boolean_t initialized;
 static boolean_t recovery_pending;
+static boolean_t pool_read_only;
 
 static void create_zpl(objset_t *, nvlist_t *, dmu_tx_t *);
 static int wait_for_replacement(const char *, const char *, const char *);
@@ -55,6 +57,10 @@ open_pinned_file(const char *path, int flags, int *fd)
 	pthread_mutex_lock(&files_lock);
 	for (size_t i = 0; i < file_count; i++) {
 		if (files[i].vdev_open && strcmp(path, files[i].path) == 0) {
+			if (files[i].read_only && (flags & O_ACCMODE) != O_RDONLY) {
+				error = EROFS;
+				break;
+			}
 			*fd = fcntl(files[i].fd, F_DUPFD_CLOEXEC, 0);
 			error = *fd < 0 ? errno : 0;
 			break;
@@ -64,54 +70,92 @@ open_pinned_file(const char *path, int flags, int *fd)
 	return (error);
 }
 
+/*
+ * Reserve all bytes before publishing the file to the pool. Sparse backing
+ * files are useful in tests, but a full backing volume can stall pool I/O.
+ * Fail closed on file systems without persistent preallocation.
+ */
 static int
-remember_file(const char *path, boolean_t vdev_open)
+reserve_space(int fd, uint64_t bytes)
+{
+	fstore_t store = {
+		.fst_flags = F_ALLOCATEALL | F_ALLOCATEPERSIST,
+		.fst_posmode = F_PEOFPOSMODE,
+		.fst_length = (off_t)bytes
+	};
+	if (fcntl(fd, F_PREALLOCATE, &store) == -1)
+		return (errno);
+	if (store.fst_bytesalloc < (off_t)bytes)
+		return (ENOSPC);
+	if (ftruncate(fd, (off_t)bytes) || fsync(fd))
+		return (errno);
+	struct stat st;
+	if (fstat(fd, &st))
+		return (errno);
+	return (st.st_size == (off_t)bytes &&
+	    st.st_blocks >= (off_t)(bytes / 512) ? 0 : ENOSPC);
+}
+
+static int
+remember_file(const char *path, boolean_t vdev_open, boolean_t read_only,
+    uint64_t new_bytes)
 {
 	struct stat before, after;
 	char canonical[MAXPATHLEN];
 	int fd, error;
-	int flags = O_RDWR | O_CLOEXEC | O_NONBLOCK;
+	int flags = (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NONBLOCK;
 
-	if (path == NULL || path[0] != '/')
+	if (!path || *path != '/' || !strncmp(path, "/dev/", 5))
 		return (EINVAL);
-	if (lstat(path, &before) != 0)
-		return (errno);
-	if (!S_ISREG(before.st_mode) || before.st_nlink != 1 ||
-	    before.st_uid != geteuid() || (before.st_mode & 077) != 0)
-		return (EINVAL);
-	if (realpath(path, canonical) == NULL)
-		return (errno);
-	for (size_t i = 0; i < file_count; i++) {
-		if (strcmp(canonical, files[i].path) == 0 ||
-		    (before.st_dev == files[i].device &&
-		    before.st_ino == files[i].inode))
-			return (EEXIST);
+	if (new_bytes) {
+		if (read_only || new_bytes < SPA_MINDEVSIZE ||
+		    new_bytes > INT64_MAX || (new_bytes & 4095))
+			return (EINVAL);
+		flags |= O_CREAT | O_EXCL;
+	} else {
+		if (lstat(path, &before))
+			return (errno);
+		if (!S_ISREG(before.st_mode) || before.st_nlink != 1 ||
+		    before.st_uid != geteuid() || (before.st_mode & 077))
+			return (EINVAL);
 	}
-
 #ifdef O_NOFOLLOW_ANY
 	flags |= O_NOFOLLOW_ANY;
 #else
 	flags |= O_NOFOLLOW;
 #endif
-	fd = open(canonical, flags);
+	fd = open(path, flags, 0600);
 	if (fd < 0)
 		return (errno);
-	if (fstat(fd, &after) != 0) {
+	if (fstat(fd, &after) || !realpath(path, canonical)) {
 		error = errno;
 		goto fail;
 	}
 	if (!S_ISREG(after.st_mode) || after.st_nlink != 1 ||
-	    after.st_uid != geteuid() || (after.st_mode & 077) != 0 ||
-	    after.st_dev != before.st_dev || after.st_ino != before.st_ino) {
+	    after.st_uid != geteuid() || (after.st_mode & 077) ||
+	    (!new_bytes && (after.st_dev != before.st_dev ||
+	    after.st_ino != before.st_ino))) {
 		error = EINVAL;
 		goto fail;
 	}
-	if (after.st_size < SPA_MINDEVSIZE) {
-		error = EOVERFLOW;
+	for (size_t i = 0; i < file_count; i++) {
+		if (!strcmp(canonical, files[i].path) ||
+		    (after.st_dev == files[i].device &&
+		    after.st_ino == files[i].inode)) {
+			error = EEXIST;
+			goto fail;
+		}
+	}
+	if (flock(fd, LOCK_EX | LOCK_NB)) {
+		error = errno;
 		goto fail;
 	}
-	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-		error = errno;
+	if (new_bytes) {
+		error = reserve_space(fd, new_bytes);
+		if (error)
+			goto fail;
+	} else if (after.st_size < SPA_MINDEVSIZE) {
+		error = EOVERFLOW;
 		goto fail;
 	}
 
@@ -122,10 +166,13 @@ remember_file(const char *path, boolean_t vdev_open)
 	file->device = after.st_dev;
 	file->inode = after.st_ino;
 	file->vdev_open = vdev_open;
+	file->read_only = read_only;
 	pthread_mutex_unlock(&files_lock);
 	return (0);
 
 fail:
+	if (new_bytes)
+		(void) ftruncate(fd, 0);
 	(void) close(fd);
 	return (error);
 }
@@ -335,7 +382,7 @@ create_zpl(objset_t *os, nvlist_t *props, dmu_tx_t *tx)
 }
 
 static int
-create_pool(const char *pool, nvlist_t *props)
+create_pool(const char *pool, nvlist_t *props, boolean_t reserved)
 {
 	nvlist_t *root = new_vdev(VDEV_TYPE_ROOT);
 	nvlist_t *raidz = new_vdev(VDEV_TYPE_RAIDZ);
@@ -345,6 +392,9 @@ create_pool(const char *pool, nvlist_t *props)
 
 	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++)
 		leaves[i] = file_vdev(files[i].path);
+	/* Match the APFS allocation block for reserved file vdevs. */
+	if (reserved)
+		fnvlist_add_uint64(raidz, ZPOOL_CONFIG_ASHIFT, 12);
 	fnvlist_add_uint64(raidz, ZPOOL_CONFIG_NPARITY, 1);
 	fnvlist_add_nvlist_array(raidz, ZPOOL_CONFIG_CHILDREN,
 	    (const nvlist_t *const *)leaves, FSKIT_POOL_VDEVS);
@@ -510,7 +560,7 @@ enable_writes(const char *pool)
 
 static int
 open_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
-    boolean_t create)
+    boolean_t create, boolean_t read_only, uint64_t new_bytes)
 {
 	nvlist_t *props, *labels[FSKIT_POOL_VDEVS] = { NULL };
 	int error = 0;
@@ -522,9 +572,18 @@ open_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 		return (strcmp(pool_name, pool) == 0 ? EEXIST : EBUSY);
 
 	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++) {
-		error = remember_file(paths[i], B_TRUE);
-		if (error != 0)
+		error = remember_file(paths[i], B_TRUE, read_only, new_bytes);
+		if (error != 0) {
+			/* Nothing has reached spa_create yet. Release only
+			 * space on descriptors we created with O_EXCL. */
+			if (create && new_bytes) {
+				for (size_t j = 0; j < i; j++)
+					(void) ftruncate(files[j].fd, 0);
+			}
 			goto out;
+		}
+		if (create && new_bytes)
+			continue; /* retained descriptor from exclusive creation */
 		if (create) {
 			error = check_blank(files[i].fd);
 			if (error != 0)
@@ -536,11 +595,17 @@ open_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 	}
 
 	props = pool_props();
-	error = create ? create_pool(pool, props) :
+	if (read_only)
+		fnvlist_add_uint64(props, zpool_prop_to_name(ZPOOL_PROP_READONLY),
+		    B_TRUE);
+	error = create ? create_pool(pool, props, new_bytes != 0) :
 	    import_pool(pool, props, labels, FSKIT_POOL_VDEVS, NULL);
 	nvlist_free(props);
 	if (error == 0) {
 		(void) strlcpy(pool_name, pool, sizeof (pool_name));
+		pool_read_only = read_only;
+		if (read_only)
+			goto out;
 		error = enable_writes(pool);
 		if (error == 0 && !create)
 			error = zfs_fskit_drain_unlinked(pool);
@@ -563,7 +628,7 @@ int
 fskit_pool_create(const char *pool, const char *const paths[FSKIT_POOL_VDEVS])
 {
 	pthread_mutex_lock(&pool_lock);
-	int error = open_pool(pool, paths, B_TRUE);
+	int error = open_pool(pool, paths, B_TRUE, B_FALSE, 0);
 	pthread_mutex_unlock(&pool_lock);
 	return (error);
 }
@@ -572,7 +637,29 @@ int
 fskit_pool_import(const char *pool, const char *const paths[FSKIT_POOL_VDEVS])
 {
 	pthread_mutex_lock(&pool_lock);
-	int error = open_pool(pool, paths, B_FALSE);
+	int error = open_pool(pool, paths, B_FALSE, B_FALSE, 0);
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+int
+fskit_pool_create_sized(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS], uint64_t bytes)
+{
+	if (!bytes)
+		return (EINVAL);
+	pthread_mutex_lock(&pool_lock);
+	int error = open_pool(pool, paths, B_TRUE, B_FALSE, bytes);
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+int
+fskit_pool_import_readonly(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS])
+{
+	pthread_mutex_lock(&pool_lock);
+	int error = open_pool(pool, paths, B_FALSE, B_TRUE, 0);
 	pthread_mutex_unlock(&pool_lock);
 	return (error);
 }
@@ -586,14 +673,22 @@ fskit_pool_export(const char *pool)
 	if (recovery_pending && pool != NULL && strcmp(pool, pool_name) == 0)
 		error = 0;
 	if (error == 0) {
-		if (!recovery_pending)
+		/*
+		 * Without a sync thread spa_export skips the wait for
+		 * asynchronous dataset eviction. Drain queued releases
+		 * before it checks the last SPA reference.
+		 */
+		if (pool_read_only)
+			dmu_buf_user_evict_wait();
+		else if (!recovery_pending)
 			zfs_fskit_disable_test_writes(pool);
 		error = spa_export(pool, NULL, B_FALSE, B_FALSE);
 		if (error == 0) {
 			pool_name[0] = '\0';
 			recovery_pending = B_FALSE;
+			pool_read_only = B_FALSE;
 			forget_all_files();
-		} else if (!recovery_pending) {
+		} else if (!recovery_pending && !pool_read_only) {
 			(void) enable_writes(pool);
 		}
 	}
@@ -645,6 +740,8 @@ fskit_pool_snapshot(const char *pool, const char *snapshot)
 
 	pthread_mutex_lock(&pool_lock);
 	error = check_pool(pool);
+	if (!error && pool_read_only)
+		error = EROFS;
 	if (error == 0 && snprintf(name, sizeof (name), "%s@%s", pool,
 	    snapshot) >= (int)sizeof (name))
 		error = ENAMETOOLONG;
@@ -665,6 +762,8 @@ fskit_pool_scrub(const char *pool)
 
 	pthread_mutex_lock(&pool_lock);
 	int error = check_pool(pool);
+	if (!error && pool_read_only)
+		error = EROFS;
 	if (error == 0)
 		error = spa_open(pool, &spa, FTAG);
 	if (error == 0) {
@@ -768,6 +867,13 @@ out:
 int
 fskit_pool_replace(const char *pool, const char *old_path, const char *new_path)
 {
+	return (fskit_pool_replace_sized(pool, old_path, new_path, 0));
+}
+
+int
+fskit_pool_replace_sized(const char *pool, const char *old_path,
+    const char *new_path, uint64_t bytes)
+{
 	char canonical[MAXPATHLEN];
 	size_t index;
 	int error, register_error;
@@ -777,6 +883,8 @@ fskit_pool_replace(const char *pool, const char *old_path, const char *new_path)
 
 	pthread_mutex_lock(&pool_lock);
 	error = check_pool(pool);
+	if (!error && pool_read_only)
+		error = EROFS;
 	if (error != 0)
 		goto out;
 	if (file_count != FSKIT_POOL_VDEVS) {
@@ -795,10 +903,10 @@ fskit_pool_replace(const char *pool, const char *old_path, const char *new_path)
 		goto out;
 	}
 
-	error = remember_file(new_path, B_TRUE);
+	error = remember_file(new_path, B_TRUE, B_FALSE, bytes);
 	if (error != 0)
 		goto out;
-	error = check_blank(files[FSKIT_POOL_VDEVS].fd);
+	error = bytes ? 0 : check_blank(files[FSKIT_POOL_VDEVS].fd);
 	if (error != 0) {
 		forget_file(FSKIT_POOL_VDEVS);
 		goto out;
@@ -938,9 +1046,18 @@ int
 fskit_pool_recover(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
     const char *new_path)
 {
+	return (fskit_pool_recover_sized(pool, paths, new_path, 0));
+}
+
+int
+fskit_pool_recover_sized(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS], const char *new_path,
+    uint64_t bytes)
+{
 	nvlist_t *labels[FSKIT_POOL_VDEVS] = { NULL };
 	size_t surviving = FSKIT_POOL_VDEVS - 1, missing = 0;
 	uint64_t missing_guid;
+	boolean_t release_reservation = B_FALSE;
 	int error = 0;
 
 	if (pool == NULL || pool_namecheck(pool, NULL, NULL) || paths == NULL)
@@ -964,7 +1081,7 @@ fskit_pool_recover(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 		if (paths[i] == NULL)
 			continue;
 		size_t index = file_count;
-		error = remember_file(paths[i], B_TRUE);
+		error = remember_file(paths[i], B_TRUE, B_FALSE, 0);
 		if (error != 0)
 			goto out;
 		if (zpool_read_label(files[index].fd, &labels[index], NULL) != 0) {
@@ -972,9 +1089,10 @@ fskit_pool_recover(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 			goto out;
 		}
 	}
-	error = remember_file(new_path, B_FALSE);
+	error = remember_file(new_path, B_FALSE, B_FALSE, bytes);
+	release_reservation = error == 0 && bytes != 0;
 	if (error == 0)
-		error = check_blank(files[surviving].fd);
+		error = bytes ? 0 : check_blank(files[surviving].fd);
 	if (error != 0)
 		goto out;
 
@@ -989,6 +1107,7 @@ fskit_pool_recover(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 	error = verify_recovery_sources(pool, missing_guid, surviving);
 	if (error == 0) {
 		pthread_mutex_lock(&files_lock);
+		release_reservation = B_FALSE;
 		files[surviving].vdev_open = B_TRUE;
 		pthread_mutex_unlock(&files_lock);
 		error = attach_replacement(pool, missing_guid, surviving);
@@ -1006,6 +1125,8 @@ fskit_pool_recover(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 		error = export_error;
 
 out:
+	if (release_reservation)
+		(void) ftruncate(files[surviving].fd, 0);
 	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++)
 		nvlist_free(labels[i]);
 	if (pool_name[0] == '\0')

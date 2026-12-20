@@ -1,0 +1,110 @@
+#!/bin/sh
+# SPDX-License-Identifier: CDDL-1.0
+set -eu
+umask 077
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+python3 "$root/tests/fskit/test_package_profiles.py"
+cd "${1:-$root}"
+build_dir=$(pwd -P)
+mkdir -p .local-build
+work=$(mktemp -d "$build_dir/.local-build/p.XXXXXX")
+pid=
+stop_service() {
+    if [ -n "$pid" ]; then
+        kill -TERM "$pid" 2>/dev/null || :
+        service_pid=$pid
+        pid=
+        wait "$service_pid"
+    fi
+}
+cleanup() {
+    stop_service || :
+    if [ -f "$work/server.log" ]; then
+        cat "$work/server.log"
+    fi
+    rm -r -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
+package="$root/scripts/fskit-package.sh"
+bundle_id=org.example.openzfs.package-test
+mkdir "$work/Relocated App"
+"$package" --mode adhoc --build-dir "$build_dir" --output-dir "$work" --bundle-id "$bundle_id"
+if "$package" --mode adhoc --build-dir "$build_dir" --output-dir "$work" 2>"$work/overwrite.log"; then
+    echo "Packaging overwrote an existing application" >&2
+    exit 1
+fi
+grep -q 'output bundle already exists' "$work/overwrite.log"
+if "$package" --mode adhoc --output-dir "$work/unused" --identity - 2>"$work/mode.log"; then
+    echo "Ad-hoc packaging accepted signing options" >&2
+    exit 1
+fi
+grep -q 'require --mode signed' "$work/mode.log"
+if "$package" --mode signed --check-profiles 2>"$work/profile.log"; then
+    echo "Signed profile preflight accepted missing provisioning data" >&2
+    exit 1
+fi
+grep -q -- '--host-profile' "$work/profile.log"
+printf 'synthetic input\n' >"$work/profile-mock"
+if "$package" --mode signed --check-profiles --team-id TESTTEAM01 \
+    --identity 0000000000000000000000000000000000000000 \
+    --app-group group.org.example.fskit --host-profile "$work/profile-mock" \
+    --extension-profile "$work/profile-mock" --service-profile "$work/profile-mock" \
+    2>"$work/invalid.log"; then
+    echo "Signed profile preflight accepted invalid CMS data" >&2
+    exit 1
+fi
+grep -q 'host profile is not a readable CMS profile' "$work/invalid.log"
+if grep -Eq 'profile-mock|TESTTEAM01' "$work/invalid.log"; then
+    echo "Profile preflight printed signing arguments" >&2
+    exit 1
+fi
+mv "$work/ZFSFSKit.app" "$work/Relocated App/"
+app="$work/Relocated App/ZFSFSKit.app"
+extension="$app/Contents/Extensions/ZFSFSKit.appex"
+helper="$app/Contents/Helpers/zfs-fskit-pool.app"
+service="$helper/Contents/MacOS/zfs-fskit-pool"
+
+/usr/bin/codesign --verify --deep --strict --all-architectures "$app"
+test "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = "$bundle_id"
+test "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$extension/Contents/Info.plist")" = "$bundle_id.fsext"
+test "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$helper/Contents/Info.plist")" = "$bundle_id.pool"
+test "$(/usr/bin/plutil -extract LSBackgroundOnly raw "$helper/Contents/Info.plist")" = true
+for target in "$app" "$extension" "$helper"; do
+    test ! -e "$target/Contents/embedded.provisionprofile"
+    /usr/bin/codesign -d --verbose=2 "$target" 2>"$work/signature.log"
+    grep -q '^Signature=adhoc$' "$work/signature.log"
+    /usr/bin/codesign -d --entitlements - --xml "$target" >"$work/entitlements.plist"
+    if [ "$target" = "$extension" ]; then
+        python3 -c 'import plistlib,sys; assert plistlib.load(sys.stdin.buffer) == {
+            "com.apple.security.app-sandbox": True,
+        }' <"$work/entitlements.plist"
+    else
+        test ! -s "$work/entitlements.plist"
+    fi
+done
+
+# Drop overrides so successful loading exercises the relocated bundle.
+unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES
+unset DYLD_FRAMEWORK_PATH DYLD_FALLBACK_FRAMEWORK_PATH
+export ZFS_FSKIT_SOCKET="$work/s"
+set -- "$work/1" "$work/2" "$work/3" "$work/4"
+"$service" create fskit_lab "$@"
+"$service" serve fskit_lab "$@" >"$work/server.log" 2>&1 &
+pid=$!
+attempts=0
+until [ -S "$ZFS_FSKIT_SOCKET" ]; do
+    kill -0 "$pid"
+    attempts=$((attempts + 1))
+    if [ "$attempts" -gt 300 ]; then
+        echo "Timed out waiting for the packaged pool service" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+"$build_dir/fskit-remote-test" write
+"$build_dir/fskit-remote-test" verify
+stop_service
+echo "FSKit package and relocated service tests passed."

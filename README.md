@@ -4,15 +4,16 @@ This experimental branch adds a user-space RAIDZ1 service and a writable
 FSKit client to the [upstream FSKit prototype](https://github.com/openzfsonosx/openzfs-fork/tree/820288f3131f5aeb4782063f6324fb77db827b03).
 It runs the OpenZFS storage engine in an ordinary process on Apple Silicon.
 
-**Use only disposable test data.** The writable path accepts four private
-regular files. Each image created by the CLI has a logical size of 128 MiB.
-The original block-device path stays read-only. There is no supported way
-to use this branch as a raw SSD array. Four images on one physical disk
-cannot protect against failure of that disk.
+**Use only disposable test data.** The writable path uses four private
+regular files. The [SSD workflow](tests/fskit/SSDS.md) checks for four
+separate external USB SSDs and reserves one file on each APFS volume.
+The original block-device path stays read-only. Four images on a single
+drive share one failure domain. Even separate SSDs in one enclosure
+share power and the USB connection.
 
 ## Build and test
 
-Use an Apple Silicon Mac, Xcode with the macOS 27 SDK, Homebrew, and a short,
+Use an Apple Silicon Mac, Xcode with the macOS 27 SDK, Homebrew, Python 3.9 or later and a short,
 writable source path. The local test socket path must fit in 103 bytes.
 Run these commands from the repository root as an ordinary user.
 
@@ -62,8 +63,9 @@ set -- "$1" "$lab/5" "$3" "$4"
 ./zfs-fskit-pool status fskit_lab "$@"
 ```
 
-Each maintenance command imports and exports the pool. Even `status` performs
-a writable import. Stop the foreground service before maintenance.
+Each maintenance command imports and exports the pool. Status opens the
+images read-only and reports RAIDZ alignment, scan results and dataset space
+in bytes. Stop the foreground service before maintenance.
 `replace` takes a one-based slot and a new filename. It waits for the
 resilver and verifies the final topology. The old file is left in place.
 To recover an exported pool with exactly one missing member, pass a dash
@@ -89,6 +91,50 @@ From another shell in the build directory, set `ZFS_FSKIT_SOCKET` to the
 same absolute socket path. Run `./fskit-remote-test write` once, then
 `./fskit-remote-test verify`. The client creates test data and expects a
 specific directory layout.
+
+## Reserved images and local file transfer
+
+The basic create command makes four sparse 128 MiB fixtures. For larger
+files, append `-sized` to `create`, `replace` or `recover` and add a final
+size in MiB per new image. These operations require persistent preallocation
+and check allocated blocks. A new sized pool uses 4 KiB alignment (ashift 12).
+Leave free space on the backing volumes for APFS and copy-on-write metadata.
+The low-level CLI allows all four files on one volume for local testing.
+Use the [SSD selector](tests/fskit/SSDS.md) to enforce physical separation.
+The [local wrapper](tests/fskit/LOCAL.md) can reuse private member references.
+
+For a service running on a private socket, a second terminal can use the
+same absolute `ZFS_FSKIT_SOCKET` path to access regular files directly in
+the root dataset without a Finder mount. For example, with a writable
+service started as above, use a separate disposable fixture for these commands.
+
+```sh
+./zfs-fskit-files put fskit_lab ./README.md sample.md
+./zfs-fskit-files ls fskit_lab
+./zfs-fskit-files get fskit_lab sample.md ./sample-copy.md
+cmp ./README.md ./sample-copy.md
+```
+
+Only file contents are copied. Use paths without symlinks. Existing names
+are never overwritten. Inspect partial destinations after an error.
+Listings escape control characters, non-ASCII bytes and backslashes.
+For read-only sessions use `serve-ro` in place of `serve`. The client and
+service negotiate read-only mode, the service refuses mutations, and the
+pool and descriptors are opened read-only. On SIGTERM or Ctrl-C the service
+stops accepting connections, waits for the current client to disconnect
+and exports the pool.
+
+## Finder visibility
+
+The signed macOS host lets you add four images, start the helper, request
+a read-only or writable FSKit mount, reveal it in Finder and unmount it.
+A mounted pool and its four underlying APFS volumes are distinct mounts.
+To show only the pool in Finder, first verify the signed host works, unmount
+the pool and wait for export. The underlying volumes can then be individually
+remounted using `diskutil mount nobrowse` with each APFS volume UUID.
+A normal remount restores visibility. Never eject a backing volume from an
+active pool. The scripts do not change global Finder preferences, automatic
+mount rules or the visibility of any drive.
 
 ## Architecture and safety boundaries
 
@@ -121,16 +167,12 @@ specific directory layout.
 
 ## Signing and remaining work
 
-The SDK build alone does not grant FSKit privileges. For a signed deployment
-the extension and service need the same developer-owned
-[App Group](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.application-groups).
-Replace the sample identifiers in both entitlement templates under
-`cmd/os/macos/ZFSFSKit/` and set `FSKIT_APP_GROUP` to the matching value
-when building both binaries. The extension requires the FSKit module
-entitlement and App Sandbox. The optional macOS 27 activator uses the
-FSClient mount API and requires the corresponding mount entitlement.
-The extension ignores `ZFS_FSKIT_SOCKET`. Both peers use the group container
-for signed operation. The build does not package or sign Homebrew libraries.
+The [packager](cmd/os/macos/ZFSFSKit/packaging/README.md) bundles the
+host, FSKit module, service and their Homebrew dylibs. Ad-hoc signing
+supports local integrity checks and testing the packaged helper.
+A system mount requires Apple-issued profiles for the three targets,
+a common App Group and the host mount and extension module entitlements.
+The signed extension ignores `ZFS_FSKIT_SOCKET` and uses its App Group.
 
 Production use needs independent on-disk compatibility testing, real
 device arbitration, crash and power-loss tests, full attribute and ACL

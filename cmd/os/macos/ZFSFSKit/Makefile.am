@@ -12,9 +12,9 @@ if BUILD_FSKIT
 # The fskit-lab target builds the .appex, the service and test programs.
 #
 
-noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool
+noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files
 check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
-	fskit-volume-test fskit-frontend-test
+	fskit-volume-test fskit-frontend-test fskit-activator-test
 
 fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h
 fskit_volume_test_SOURCES = $(fskit_ui) $(fskit_engine) $(fskit_client) tests/fskit/test_volume.m
@@ -30,9 +30,23 @@ fskit_frontend_test_OBJCFLAGS = -fobjc-arc
 fskit_frontend_test_LDFLAGS = -framework Foundation -framework FSKit
 
 ZFSFSKitActivator_SOURCES = %D%/ZFSFSKitActivator.m
-ZFSFSKitActivator_CPPFLAGS = -I$(srcdir)/%D%
+ZFSFSKitActivator_CPPFLAGS = -I$(srcdir)/%D% $(fskit_group)
 ZFSFSKitActivator_OBJCFLAGS = -fobjc-arc
-ZFSFSKitActivator_LDFLAGS = -framework Foundation -framework FSKit
+ZFSFSKitActivator_LDFLAGS = -framework Foundation -framework FSKit \
+	-framework AppKit -framework Security
+
+fskit_activator_test_SOURCES = tests/fskit/test_activator.m
+fskit_activator_test_CPPFLAGS = $(ZFSFSKitActivator_CPPFLAGS)
+fskit_activator_test_OBJCFLAGS = $(ZFSFSKitActivator_OBJCFLAGS)
+fskit_activator_test_LDFLAGS = $(ZFSFSKitActivator_LDFLAGS)
+
+# Application group is an external build parameter. These small translation
+# units must agree even if the group changes in an incremental build.
+.PHONY: fskit-refresh-group
+%D%/ZFSFSKitActivator-ZFSFSKitActivator.$(OBJEXT) \
+%D%/ZFSFSKit-fskit_rpc.$(OBJEXT) \
+%D%/zfs_fskit_files-fskit_rpc.$(OBJEXT) \
+%D%/zfs_fskit_pool-fskit_rpc.$(OBJEXT): fskit-refresh-group
 
 FSKIT_APP_GROUP = group.org.openzfsonosx.fskit
 fskit_group = -DFSKIT_APP_GROUP=\"$(FSKIT_APP_GROUP)\"
@@ -57,6 +71,12 @@ fskit_mutations_test_SOURCES = $(fskit_pool) tests/fskit/test_mutations.c
 fskit_mutations_test_CPPFLAGS = $(fskit_flags)
 fskit_mutations_test_LDADD = $(ZFSFSKit_LDADD)
 fskit_mutations_test_LDFLAGS = $(zfs_fskit_pool_LDFLAGS)
+
+zfs_fskit_files_SOURCES = $(fskit_client) %D%/fskit_files.c
+zfs_fskit_files_CPPFLAGS = -I$(srcdir)/%D% $(fskit_group)
+zfs_fskit_files_CFLAGS = -Wall -Wextra -std=gnu99
+zfs_fskit_files_OBJCFLAGS = -fobjc-arc
+zfs_fskit_files_LDFLAGS = -framework Foundation
 
 fskit_remote_test_SOURCES = $(fskit_client) tests/fskit/test_remote.c
 fskit_remote_test_CPPFLAGS = -I$(srcdir)/%D%
@@ -130,10 +150,15 @@ clean-local:
 	rm -rf ZFSFSKit.appex
 
 dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
+	scripts/fskit-package.sh scripts/fskit-package.py scripts/fskit-ssds.py \
+	scripts/fskit-local.py tests/fskit/test_local.py tests/fskit/LOCAL.md \
+	tests/fskit/test_package.sh tests/fskit/test_package_profiles.py \
+	tests/fskit/test_ssds.py tests/fskit/test_sized.py tests/fskit/SSDS.md \
+	%D%/packaging/README.md \
 	%D%/Info.plist %D%/ZFSFSKit.entitlements %D%/zfs-fskit-pool.entitlements
 
 .PHONY: fskit-lab check-fskit
-fskit-lab: $(APPEX_PLIST) ZFSFSKitActivator zfs-fskit-pool $(check_PROGRAMS)
+fskit-lab: $(APPEX_PLIST) ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files $(check_PROGRAMS)
 
 check-fskit: fskit-lab
 	$(SHELL) $(srcdir)/tests/fskit/run.sh

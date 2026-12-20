@@ -12,6 +12,7 @@ typedef struct zfs_fskit_remote zfs_fskit_remote_t;
 #pragma clang assume_nonnull begin
 int zfs_fskit_remote_probe(const char *, uint64_t *);
 int zfs_fskit_remote_open(const char *, uint64_t, zfs_fskit_remote_t *_Nullable *_Nonnull);
+bool zfs_fskit_remote_readonly(const zfs_fskit_remote_t *);
 void zfs_fskit_remote_close(zfs_fskit_remote_t *_Nullable);
 int zfs_fskit_remote_root_obj(zfs_fskit_remote_t *, uint64_t *);
 int zfs_fskit_remote_statfs(zfs_fskit_remote_t *, uint64_t *, uint64_t *,

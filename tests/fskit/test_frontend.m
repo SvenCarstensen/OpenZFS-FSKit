@@ -47,6 +47,12 @@ zfs_fskit_remote_open(const char *pool, uint64_t guid, zfs_fskit_remote_t **out)
 	return (*out == NULL ? ENOMEM : 0);
 }
 
+bool
+zfs_fskit_remote_readonly(const zfs_fskit_remote_t *remote)
+{
+	return (false);
+}
+
 void
 zfs_fskit_remote_close(zfs_fskit_remote_t *remote)
 {

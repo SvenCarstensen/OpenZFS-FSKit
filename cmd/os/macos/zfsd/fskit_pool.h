@@ -23,6 +23,17 @@ int fskit_pool_create(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS]);
 int fskit_pool_import(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS]);
+int fskit_pool_import_readonly(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS]);
+/* Allocate new files with O_EXCL and keep their descriptors pinned through
+ * initialization. Sizes are bytes, not sectors or MiB. */
+int fskit_pool_create_sized(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS], uint64_t bytes);
+int fskit_pool_replace_sized(const char *pool, const char *old_path,
+    const char *new_path, uint64_t bytes);
+int fskit_pool_recover_sized(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS], const char *new_path,
+    uint64_t bytes);
 int fskit_pool_export(const char *pool);
 int fskit_pool_guid(const char *pool, uint64_t *guid);
 /* The caller frees the returned status with nvlist_free(). */

@@ -10,6 +10,7 @@
 
 struct zfs_fskit_remote {
 	int fd;
+	bool read_only;
 	pthread_mutex_t lock;
 };
 
@@ -35,6 +36,12 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	}
 	pthread_mutex_unlock(&r->lock);
 	return (err ? err : (int)p->error);
+}
+
+bool
+zfs_fskit_remote_readonly(const zfs_fskit_remote_t *r)
+{
+	return (r->read_only);
 }
 
 void
@@ -75,8 +82,10 @@ begin(const char *pool, uint64_t *guid, zfs_fskit_remote_t **out)
 		err = exchange(r, &q, &p, NULL, NULL);
 	if (!err && (!p.value[0] || (out && *guid != p.value[0])))
 		err = ESTALE;
-	if (!err)
+	if (!err) {
 		*guid = p.value[0];
+		r->read_only = p.value[1] != 0;
+	}
 	if (out && !err)
 		*out = r;
 	else

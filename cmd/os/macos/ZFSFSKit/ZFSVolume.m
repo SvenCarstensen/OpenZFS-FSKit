@@ -126,7 +126,8 @@ static const FSDirectoryCookie after_dotdot = 2;
 	if (self) {
 		_poolName = [poolName copy];
 		_remote = remote;
-		_readOnly = remote == NULL || readOnly;
+		_readOnly = remote == NULL || readOnly ||
+		    zfs_fskit_remote_readonly(remote);
 		_items = [[NSMutableDictionary alloc] init];
 		_pendingReclaims = [[NSMutableSet alloc] init];
 	} else if (remote != NULL) {

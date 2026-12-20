@@ -3,6 +3,8 @@
 # Run from the build directory, without sudo. Only create fresh fixtures.
 set -eu
 umask 077
+export PYTHONDONTWRITEBYTECODE=1
+suite=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p .local-build
 work=$(mktemp -d "$PWD/.local-build/z.XXXXXX")
 pid=
@@ -37,6 +39,11 @@ trap 'exit 1' INT TERM HUP
 
 mkdir "$work/pool" "$work/fs"
 ./fskit-frontend-test
+./fskit-activator-test "$work"
+python3 "$suite/test_ssds.py"
+python3 "$suite/test_local.py"
+python3 "$suite/test_sized.py"
+"$suite/test_package.sh" "$PWD"
 ./fskit-pool-test "$work/pool"
 ./fskit-mutations-test "$work/fs"
 
