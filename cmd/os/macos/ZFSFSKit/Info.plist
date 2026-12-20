@@ -14,7 +14,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>2.4.1</string>
 	<key>CFBundleVersion</key>
-	<string>2410</string>
+	<string>2412</string>
 	<key>CFBundleExecutable</key>
 	<string>ZFSFSKit</string>
 	<key>CFBundleDevelopmentRegion</key>
@@ -37,6 +37,8 @@
 		<key>FSShortName</key>
 		<string>zfs</string>
 		<key>FSSupportsBlockResources</key>
+		<true/>
+		<key>FSSupportsGenericURLResources</key>
 		<true/>
 		<key>FSSupportsServerURLs</key>
 		<true/>

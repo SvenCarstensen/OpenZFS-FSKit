@@ -96,8 +96,10 @@ built app for notarization before deployment.
 [Provisioning profiles](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles)
 · [Developer ID signing](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac/)
 
-After launching the signed app, enable its filesystem extension in
-**System Settings → General → Login Items & Extensions → File System Extensions**.
+Install the signed app and launch only the installed copy. Choose
+**File System Extension Settings…** in the app or open
+**System Settings → General → Login Items & Extensions → By Category → File System Extensions**.
+Enable **OpenZFS Filesystem Extension** there.
 The operating system must authorize the signed extension and accept its
 mount before Finder can open the volume.
 [Apple FSKit example](https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system)

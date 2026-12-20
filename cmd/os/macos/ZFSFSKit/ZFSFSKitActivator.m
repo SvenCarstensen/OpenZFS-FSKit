@@ -18,6 +18,7 @@
 static NSString *const defaultModuleID = @"org.openzfsonosx.filesystems.zfs.fsext";
 static NSString *const mountEntitlement = @"com.apple.developer.fskit.mount";
 static NSString *const appGroup = @FSKIT_APP_GROUP;
+static NSString *const extensionSettingsPath = @"System Settings → General → Login Items & Extensions → By Category → File System Extensions";
 static const NSUInteger imageCount = 4;
 static const NSUInteger logLimit = 4096;
 
@@ -279,9 +280,10 @@ static int
 find_mount(NSURL *url, NSString *pool, const fsid_t *identity, struct statfs *result)
 {
 	struct statfs *entries = NULL;
+	errno = 0;
 	int count = getmntinfo_r_np(&entries, MNT_NOWAIT);
 	if (count <= 0) {
-		int error = errno ?: EIO;
+		int error = errno == 0 || errno == ENOENT ? EIO : errno;
 		free(entries);
 		return (error);
 	}
@@ -301,6 +303,18 @@ find_mount(NSURL *url, NSString *pool, const fsid_t *identity, struct statfs *re
 	}
 	free(entries);
 	return (error);
+}
+
+static BOOL
+matches_mount_point(NSURL *url, const struct statfs *expected)
+{
+	const char *path = url.fileSystemRepresentation;
+	struct statfs current;
+	return (statfs(path, &current) == 0 && same_mount(expected->f_fsid, current.f_fsid) &&
+	    (current.f_flags_ext & MNT_EXT_FSKIT) && !(current.f_flags & MNT_ROOTFS) &&
+	    strcmp(path, current.f_mntonname) == 0 &&
+	    strcmp(expected->f_mntfromname, current.f_mntfromname) == 0 &&
+	    strcmp(expected->f_fstypename, current.f_fstypename) == 0);
 }
 
 /* Read one line from the specific helper instance after it has started
@@ -451,6 +465,7 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 	NSButton *_mount;
 	NSButton *_reveal;
 	NSButton *_unmount;
+	NSButton *_extensionSettings;
 	NSProgressIndicator *_progress;
 	NSArray<NSURL *> *_images;
 	HostState _state;
@@ -486,6 +501,7 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 	    (_poolSource == PoolSourceService || _images.count == imageCount);
 	_reveal.enabled = _state == HostMounted && _hasMountID && _mountURL != nil;
 	_unmount.enabled = _reveal.enabled;
+	_extensionSettings.enabled = idle && _supported;
 	BOOL busy = !idle && _state != HostMounted;
 	if (busy)
 		[_progress startAnimation:nil];
@@ -591,6 +607,8 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 	_mount = [NSButton buttonWithTitle:@"Mount" target:self action:@selector(mount:)];
 	_reveal = [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(reveal:)];
 	_unmount = [NSButton buttonWithTitle:@"Unmount" target:self action:@selector(unmount:)];
+	_extensionSettings = [NSButton buttonWithTitle:@"File System Extension Settings…"
+	    target:self action:@selector(openExtensionSettings:)];
 	_mount.keyEquivalent = @"\r";
 	_statusLabel = [NSTextField wrappingLabelWithString:@""];
 	_statusLabel.maximumNumberOfLines = 5;
@@ -616,7 +634,8 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 	sourceRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
 	sourceRow.alignment = NSLayoutAttributeCenterY;
 	sourceRow.spacing = 10;
-	NSStackView *buttons = [NSStackView stackViewWithViews:@[_mount, _reveal, _unmount, _progress]];
+	NSStackView *buttons = [NSStackView stackViewWithViews:@[
+	    _mount, _reveal, _unmount, _extensionSettings, _progress]];
 	buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
 	buttons.alignment = NSLayoutAttributeCenterY;
 	buttons.spacing = 10;
@@ -652,6 +671,18 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 {
 	(void)notification;
 	[self updateControls];
+}
+
+- (void)openExtensionSettings:(id)sender
+{
+	(void)sender;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+	if (@available(macOS 27.0, *)) {
+		if ([FSClient.sharedInstance openFileSystemExtensionsSettings])
+			return;
+	}
+#endif
+	_statusLabel.stringValue = [NSString stringWithFormat:@"Open %@.", extensionSettingsPath];
 }
 
 - (void)chooseImages:(id)sender
@@ -819,8 +850,8 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 					return;
 				}
 			}
-			[self setState:HostIdle status:@"Enable OpenZFS Filesystem Extension in "
-			    "System Settings → General → Login Items & Extensions → File System Extensions."];
+			[self setState:HostIdle status:[NSString stringWithFormat:
+			    @"Enable OpenZFS Filesystem Extension in %@.", extensionSettingsPath]];
 		});
 	}];
 }
@@ -973,6 +1004,25 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 		_statusLabel.stringValue = @"Finder could not open the volume.";
 }
 
+- (NSString *)diskutilUnmountError:(NSURL *)url
+{
+	NSTask *task = [[NSTask alloc] init];
+	task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"];
+	task.arguments = @[@"unmount", url.path];
+	task.environment = helper_environment();
+	task.currentDirectoryURL = [NSURL fileURLWithPath:@"/" isDirectory:YES];
+	task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+	task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+	task.standardError = NSFileHandle.fileHandleWithNullDevice;
+	NSError *error;
+	if (![task launchAndReturnError:&error])
+		return (error.localizedDescription ?: @"Could not start diskutil.");
+	[task waitUntilExit];
+	if (task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0)
+		return (nil);
+	return (@"diskutil could not unmount the volume. Close files on the volume and try again.");
+}
+
 - (void)unmount:(id)sender
 {
 	(void)sender;
@@ -985,28 +1035,42 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		struct statfs entry;
 		int error = find_mount(path, pool, &identity, &entry);
+		NSString *diskutilError = nil;
 		if (error == 0) {
 			NSURL *url = mount_path([NSURL fileURLWithFileSystemRepresentation:entry.f_mntonname
 			    isDirectory:YES relativeToURL:nil]);
-			struct statfs current;
 			if (url == nil)
 				error = EPERM;
-			else if (statfs(url.fileSystemRepresentation, &current) != 0 ||
-			    !same_mount(identity, current.f_fsid))
+			else if (!matches_mount_point(url, &entry))
 				error = EAGAIN;
 			else if (unmount(url.fileSystemRepresentation, MNT_NOFOLLOW | MNT_NOBLOCK) != 0) {
 				error = errno;
+				if (error == EPERM || error == EACCES) {
+					if (!matches_mount_point(url, &entry)) {
+						error = EAGAIN;
+					} else {
+						diskutilError = [self diskutilUnmountError:url];
+						error = diskutilError == nil ? 0 : EIO;
+					}
+				}
 				if (error == ENOENT)
 					error = EAGAIN;
 			}
 		}
+		if (error == 0) {
+			error = find_mount(path, pool, &identity, &entry);
+			if (error == 0)
+				error = EBUSY;
+		}
 		dispatch_async(dispatch_get_main_queue(), ^{
-			if (error == 0 || error == ENOENT) {
+			if (error == ENOENT) {
 				[self endMountWithStatus:@"Volume unmounted."];
 			} else {
 				NSString *hint = error == EBUSY ? @" Close files on the volume and try again." : @"";
+				NSString *reason = diskutilError ?: [NSString stringWithFormat:@"%@.%@",
+				    @(strerror(error)), hint];
 				[self setState:HostMounted status:[NSString stringWithFormat:
-				    @"Could not unmount the volume. %@.%@", @(strerror(error)), hint]];
+				    @"Could not unmount the volume. %@", reason]];
 				[self completeQuit:NO];
 			}
 		});

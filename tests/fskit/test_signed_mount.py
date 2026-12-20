@@ -94,24 +94,31 @@ class MountTable:
         if self.libc.fstatfs(fd, ctypes.byref(current)) != 0:
             raise OSError(ctypes.get_errno(), "Could not verify the open mount directory")
         if (tuple(current.fsid) != tuple(mount.fsid) or current.target != mount.target
-                or not current.is_fskit_pool(pool)):
+                or current.source != mount.source or not current.is_fskit_pool(pool)):
             raise TestError("The mount identity changed.")
 
-    def unmount(self, mount, pool):
+    def recheck_mount(self, mount, pool):
         current = self.identify(mount.target, pool)
-        if tuple(current.fsid) != tuple(mount.fsid):
+        if tuple(current.fsid) != tuple(mount.fsid) or current.source != mount.source:
             raise TestError("The mount identity changed before unmount.")
         fd = os.open(mount.target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             self.check_descriptor(fd, mount, pool)
         finally:
             os.close(fd)
+
+    def unmount(self, mount, pool):
+        self.recheck_mount(mount, pool)
         if self.libc.unmount(mount.target, MNT_NOFOLLOW | MNT_NOBLOCK) != 0:
             error = ctypes.get_errno()
-            message = os.strerror(error)
-            if error == errno.EBUSY:
-                message += ". Close open files on the test volume"
-            raise TestError(f"Could not unmount {os.fsdecode(mount.target)}. {message}.")
+            if error in (errno.EPERM, errno.EACCES):
+                self.recheck_mount(mount, pool)
+                command("/usr/sbin/diskutil", "unmount", os.fsdecode(mount.target))
+            else:
+                message = os.strerror(error)
+                if error == errno.EBUSY:
+                    message += ". Close open files on the test volume"
+                raise TestError(f"Could not unmount {os.fsdecode(mount.target)}. {message}.")
         if any(tuple(entry.fsid) == tuple(mount.fsid) or entry.has_pool_source(pool)
                for entry in self.entries()):
             raise TestError("The test mount is still present after unmount.")
@@ -255,15 +262,24 @@ class Fixture:
         try:
             self.mounts.check_descriptor(fd, mount, self.pool)
             name = "signed-mount-payload.bin"
+            create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             if not read_only:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                with os.fdopen(os.open(name, flags, 0o600, dir_fd=fd), "wb") as stream:
+                with os.fdopen(os.open(name, create_flags, 0o600, dir_fd=fd), "wb") as stream:
                     stream.write(payload)
                     stream.flush()
                     os.fsync(stream.fileno())
             with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as stream:
                 if stream.read(len(payload) + 1) != payload:
                     raise TestError("The mounted pool returned different payload bytes.")
+            if read_only:
+                try:
+                    probe = os.open("signed-mount-readonly-probe.bin", create_flags, 0o600, dir_fd=fd)
+                except OSError as error:
+                    if error.errno != errno.EROFS:
+                        raise TestError(f"Expected EROFS when creating a file. {error.strerror}.") from error
+                else:
+                    os.close(probe)
+                    raise TestError("The read-only mount accepted an exclusive create.")
         finally:
             os.close(fd)
 

@@ -77,35 +77,49 @@ text file, scrubbed the pool and verified both files after a read-only
 reimport. All four image digests stayed unchanged during this read-only
 session.
 
+A separate manual test mounted a pool backed by four temporary regular
+files through FSKit using the installed Apple Development-signed build.
+`FileManager` with `.skipHiddenVolumes` listed one visible test volume.
+`open -R` succeeded. The Finder check was limited to the command result.
+After export and read-only reimport, all 1,048,591 bytes matched. File
+creation returned `EROFS`, and the SHA-256 digests of all four files
+were unchanged.
+The read-only mount also rejected writes with a writable pool service.
+
 ## Optional signed mount test
 
-Enable the installed filesystem extension in System Settings, stop any
-existing service using the same App Group, and run the test as the current
-user. Supply the actual installed app. The test checks the Apple signature
-and the exact enabled extension path reported by FSClient.
+Launch only the installed signed app and enable its extension using the
+[packaging guide](../../cmd/os/macos/ZFSFSKit/packaging/README.md#apple-development-or-developer-id-signing).
+Stop any existing service using the same App Group. Run the test as your
+normal user and pass the installed app path. The test verifies the Apple
+signature and the exact enabled extension path reported by FSClient.
 
 ```sh
 python3 -B tests/fskit/test_signed_mount.py "$HOME/Applications/ZFSFSKit.app"
 ```
 
 This opt-in test creates four temporary 128 MiB regular files beneath
-`.local-build`. It requests a writable FSKit mount, writes and verifies a
-payload, unmounts and exports, then repeats the read through a read-only
-mount. It never requests a forced unmount. If a mount cannot be identified
-or is still busy, the test reports its retained directory and helper PID.
-Close open files and unmount the test volume normally before stopping the
-reported helper. Wait for export before deleting the test directory.
-The test exercises the macOS mount and file APIs. Visual verification in
-Finder is separate.
+`.local-build`. It mounts the pool through FSKit, writes and syncs a
+payload, verifies it, then unmounts and exports the pool. It reimports the
+pool read-only, verifies the same bytes and requires file creation to fail
+with `EROFS`.
+
+The test checks the mount identity before a direct unmount. It uses
+`diskutil unmount` without `force` only after `EPERM` or `EACCES` and a
+second identity check. It confirms that the mount is gone
+before exporting. If cleanup is blocked, the test reports the retained
+directory and any running helper PID. Close open files and unmount the
+test volume normally before stopping the helper. Wait for export before
+deleting the test directory.
 
 ## Coverage limits
 
-The callback tests invoke FSKit directly. The live test supplies the task
-options and mutable buffer in process. The signed service check above
-does not exercise the extension sandbox, a kernel-managed item receipt
-or a Finder mount. Independent OpenZFS compatibility remains untested.
-The automated suite uses no physical SSDs as targets. Direct writes require all four
-members. Three-member imports allow read-only access. The destructive
-failure and replacement tests cover file vdevs only.
+The callback tests invoke FSKit directly. The in-process volume test
+supplies the task options and mutable buffer. The signed mount checks
+cover macOS mount and file APIs with disposable files. Physical SSDs,
+independent OpenZFS compatibility, and production safety remain unverified.
+Direct writes require all four members. Three-member imports allow
+read-only access. The destructive failure and replacement tests cover
+file vdevs only.
 The SDK reports deprecated FSKit Operations protocols. The build retains
 them for the existing block-resource client. This is a development result.

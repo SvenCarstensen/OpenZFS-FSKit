@@ -13,7 +13,12 @@
 #include <unistd.h>
 #include "fskit_client.h"
 
+static const char fixture_path[] = "/Volumes/Synthetic Pool";
 static struct statfs fixture_mount;
+static bool mount_present;
+static int mount_table_error;
+static const struct statfs *statfs_after_unmount;
+static const struct statfs *next_statfs;
 static int unmount_error;
 static unsigned unmount_requests;
 static int external_probe_error;
@@ -24,26 +29,35 @@ static int
 mock_getmntinfo(struct statfs **entries, int flags)
 {
 	assert(flags == MNT_NOWAIT);
+	if (mount_table_error != 0) {
+		*entries = NULL;
+		errno = mount_table_error;
+		return (0);
+	}
 	*entries = malloc(sizeof (**entries));
 	assert(*entries != NULL);
-	**entries = fixture_mount;
+	**entries = mount_present ? fixture_mount : (struct statfs){ .f_flags = MNT_ROOTFS };
 	return (1);
 }
 
 static int
 mock_statfs(const char *path, struct statfs *entry)
 {
-	assert(strcmp(path, fixture_mount.f_mntonname) == 0);
-	*entry = fixture_mount;
+	assert(strcmp(path, fixture_path) == 0);
+	*entry = next_statfs != NULL ? *next_statfs : fixture_mount;
+	next_statfs = NULL;
 	return (0);
 }
 
 static int
 mock_unmount(const char *path, int flags)
 {
-	assert(strcmp(path, fixture_mount.f_mntonname) == 0);
+	assert(strcmp(path, fixture_path) == 0);
 	assert(flags == (MNT_NOFOLLOW | MNT_NOBLOCK));
 	unmount_requests++;
+	next_statfs = statfs_after_unmount;
+	if (unmount_error == 0)
+		mount_present = false;
 	errno = unmount_error;
 	return (unmount_error == 0 ? 0 : -1);
 }
@@ -72,6 +86,9 @@ mock_probe_access(const char *pool, uint64_t *guid, bool *readOnly)
 @interface TestHost : ZFSHost
 @property NSUInteger stopRequests;
 @property NSUInteger selectionUpdates;
+@property NSUInteger diskutilRequests;
+@property (copy) NSString *diskutilError;
+@property BOOL diskutilRemovesMount;
 @end
 
 @implementation TestHost
@@ -84,6 +101,15 @@ mock_probe_access(const char *pool, uint64_t *guid, bool *readOnly)
 {
 	self.stopRequests++;
 	[super stopHelperWithStatus:status];
+}
+
+- (NSString *)diskutilUnmountError:(NSURL *)url
+{
+	assert(strcmp(url.fileSystemRepresentation, fixture_path) == 0);
+	self.diskutilRequests++;
+	if (self.diskutilRemovesMount)
+		mount_present = false;
+	return (self.diskutilError);
 }
 @end
 
@@ -302,7 +328,7 @@ check_external_service(const char *parent)
 static void
 check_mount_lifecycle(void)
 {
-	strlcpy(fixture_mount.f_mntonname, "/Volumes/Synthetic Pool", sizeof (fixture_mount.f_mntonname));
+	strlcpy(fixture_mount.f_mntonname, fixture_path, sizeof (fixture_mount.f_mntonname));
 	strlcpy(fixture_mount.f_mntfromname, "zfs://localhost/Pool", sizeof (fixture_mount.f_mntfromname));
 	strlcpy(fixture_mount.f_fstypename, "zfs", sizeof (fixture_mount.f_fstypename));
 	fixture_mount.f_fsid.val[0] = 123;
@@ -314,17 +340,19 @@ check_mount_lifecycle(void)
 	assert(!is_pool_mount(&device, @"Pool"));
 
 	TestHost *host = [[TestHost alloc] init];
+	NSURL *url = [NSURL fileURLWithPath:@(fixture_path)];
+	mount_present = true;
 	[host setValue:@"Pool" forKey:@"pool"];
 	[host setState:HostMounting status:@""];
 	assert([host applicationShouldTerminate:(id)host] == NSTerminateCancel);
 	assert(host.stopRequests == 0);
-	[host mountCompleted:[NSURL fileURLWithPath:@"/Volumes/Synthetic Pool"] error:nil];
+	[host mountCompleted:url error:nil];
 	assert([[host valueForKey:@"hasMountID"] boolValue]);
 	assert(host.stopRequests == 0);
 	unmount_error = EBUSY;
 	[host unmount:nil];
 	wait_until(^BOOL { return ([[host valueForKey:@"state"] unsignedIntegerValue] == HostMounted); });
-	assert(unmount_requests == 1 && host.stopRequests == 0);
+	assert(unmount_requests == 1 && host.diskutilRequests == 0 && host.stopRequests == 0);
 	unmount_error = 0;
 	[host unmount:nil];
 	wait_until(^BOOL { return (host.stopRequests == 1); });
@@ -344,7 +372,8 @@ check_mount_lifecycle(void)
 	[host setValue:@"Pool" forKey:@"pool"];
 	[host setValue:@YES forKey:@"externalSession"];
 	[host setState:HostMounting status:@""];
-	[host mountCompleted:[NSURL fileURLWithPath:@"/Volumes/Synthetic Pool"] error:nil];
+	mount_present = true;
+	[host mountCompleted:url error:nil];
 	assert([[host valueForKey:@"hasMountID"] boolValue]);
 	assert([host applicationShouldTerminate:(id)host] == NSTerminateLater);
 	wait_until(^BOOL { return ([[host valueForKey:@"state"] unsignedIntegerValue] == HostIdle); });
@@ -354,7 +383,8 @@ check_mount_lifecycle(void)
 	[host setValue:@"Pool" forKey:@"pool"];
 	[host setValue:@YES forKey:@"externalSession"];
 	[host setState:HostMounting status:@""];
-	[host mountCompleted:[NSURL fileURLWithPath:@"/Volumes/Synthetic Pool"] error:nil];
+	mount_present = true;
+	[host mountCompleted:url error:nil];
 	fixture_mount.f_fsid.val[0]++;
 	[host refreshMount:nil];
 	assert([[host valueForKey:@"state"] unsignedIntegerValue] == HostIdle);
@@ -365,6 +395,59 @@ check_mount_lifecycle(void)
 	[host mountCompleted:nil error:[NSError errorWithDomain:NSPOSIXErrorDomain code:EBUSY userInfo:nil]];
 	assert(host.stopRequests == 2);
 	assert(![[host valueForKey:@"externalSession"] boolValue]);
+}
+
+static void
+check_unmount_fallback(void)
+{
+	TestHost *host = [[TestHost alloc] init];
+	NSURL *url = [NSURL fileURLWithPath:@(fixture_path)];
+	mount_present = true;
+	[host setValue:@"Pool" forKey:@"pool"];
+	[host setState:HostMounting status:@""];
+	[host mountCompleted:url error:nil];
+	assert([[host valueForKey:@"hasMountID"] boolValue]);
+	BOOL (^mounted)(void) = ^BOOL {
+		return ([[host valueForKey:@"state"] unsignedIntegerValue] == HostMounted);
+	};
+
+	unmount_error = EPERM;
+	host.diskutilError = @"Simulated diskutil failure.";
+	[host unmount:nil];
+	wait_until(mounted);
+	assert(host.diskutilRequests == 1 && host.stopRequests == 0);
+
+	/* A successful command is insufficient while the original FSID remains. */
+	host.diskutilError = nil;
+	[host unmount:nil];
+	wait_until(mounted);
+	assert(host.diskutilRequests == 2 && host.stopRequests == 0);
+
+	/* Changes after unmount(2) fails must prevent the path-based attempt. */
+	struct statfs changed[] = { fixture_mount, fixture_mount, fixture_mount, fixture_mount };
+	changed[0].f_fsid.val[1]++;
+	strlcpy(changed[1].f_mntfromname, "zfs://localhost/%50ool", sizeof (changed[1].f_mntfromname));
+	changed[2].f_flags_ext = 0;
+	strlcpy(changed[3].f_mntonname, "/Volumes/Other", sizeof (changed[3].f_mntonname));
+	for (size_t i = 0; i < sizeof (changed) / sizeof (changed[0]); i++) {
+		statfs_after_unmount = &changed[i];
+		[host unmount:nil];
+		wait_until(mounted);
+		assert(host.diskutilRequests == 2 && host.stopRequests == 0);
+	}
+	statfs_after_unmount = NULL;
+
+	/* A failed mount-table query never proves the FSID disappeared. */
+	struct statfs found;
+	mount_table_error = ENOENT;
+	assert(find_mount(url, @"Pool", &fixture_mount.f_fsid, &found) == EIO);
+	mount_table_error = 0;
+
+	unmount_error = EACCES;
+	host.diskutilRemovesMount = YES;
+	[host unmount:nil];
+	wait_until(^BOOL { return (host.stopRequests == 1); });
+	assert(host.diskutilRequests == 3 && !mount_present);
 }
 
 int
@@ -379,6 +462,7 @@ main(int argc, char **argv)
 		check_helper();
 		check_external_service(argv[1]);
 		check_mount_lifecycle();
+		check_unmount_fallback();
 		puts("FSKit activator validation and mocked mount lifecycle passed");
 		return (0);
 	}

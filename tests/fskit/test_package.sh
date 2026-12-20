@@ -79,6 +79,20 @@ test "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plis
 test "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$extension/Contents/Info.plist")" = "$bundle_id.fsext"
 test "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$helper/Contents/Info.plist")" = "$bundle_id.pool"
 test "$(/usr/bin/plutil -extract LSBackgroundOnly raw "$helper/Contents/Info.plist")" = true
+python3 - "$extension/Contents/Info.plist" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as plist:
+    attributes = plistlib.load(plist)["EXAppExtensionAttributes"]
+
+if attributes.get("FSSupportsGenericURLResources") is not True:
+    sys.exit("Packaged extension must set FSSupportsGenericURLResources to true")
+schemes = attributes.get("FSSupportedSchemes")
+if not isinstance(schemes, list) or "zfs" not in schemes:
+    sys.exit("Packaged extension must include zfs in FSSupportedSchemes")
+PY
+
 for target in "$app" "$extension" "$helper" "$broker"; do
     test ! -e "$target/Contents/embedded.provisionprofile"
     /usr/bin/codesign -d --verbose=2 "$target" 2>"$work/signature.log"
