@@ -75,19 +75,35 @@ open_pinned_file(const char *path, int flags, int *fd)
  * files are useful in tests, but a full backing volume can stall pool I/O.
  * Fail closed on file systems without persistent preallocation.
  */
+#ifndef FSKIT_RESERVE_CHUNK
+#define	FSKIT_RESERVE_CHUNK	(UINT64_C(16) << 30)
+#endif
+
 static int
 reserve_space(int fd, uint64_t bytes)
 {
-	fstore_t store = {
-		.fst_flags = F_ALLOCATEALL | F_ALLOCATEPERSIST,
-		.fst_posmode = F_PEOFPOSMODE,
-		.fst_length = (off_t)bytes
-	};
-	if (fcntl(fd, F_PREALLOCATE, &store) == -1)
-		return (errno);
-	if (store.fst_bytesalloc < (off_t)bytes)
-		return (ENOSPC);
-	if (ftruncate(fd, (off_t)bytes) || fsync(fd))
+	/*
+	 * A single nearly volume-sized allocation can exceed APFS's
+	 * transaction space budget even on an empty volume. Advance the
+	 * logical EOF after each persistent reservation. F_PEOFPOSMODE
+	 * appends the next allocation at the physical end of the file.
+	 */
+	for (uint64_t offset = 0; offset < bytes; ) {
+		uint64_t length = MIN(bytes - offset, FSKIT_RESERVE_CHUNK);
+		fstore_t store = {
+			.fst_flags = F_ALLOCATEALL | F_ALLOCATEPERSIST,
+			.fst_posmode = F_PEOFPOSMODE,
+			.fst_length = (off_t)length
+		};
+		if (fcntl(fd, F_PREALLOCATE, &store) == -1)
+			return (errno);
+		if (store.fst_bytesalloc < (off_t)length)
+			return (ENOSPC);
+		offset += length;
+		if (ftruncate(fd, (off_t)offset))
+			return (errno);
+	}
+	if (fsync(fd))
 		return (errno);
 	struct stat st;
 	if (fstat(fd, &st))

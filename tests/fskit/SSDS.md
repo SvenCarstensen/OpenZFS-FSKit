@@ -38,6 +38,14 @@ Platz. Die Größe ist pro SSD in MiB angegeben. Das Beispiel reserviert
 jeweils 16 GiB. Lass auf jedem Volume freien Platz für APFS-Metadaten und
 andere Dateien. Freier Platz kann sich zwischen Planung und Anlage ändern.
 
+Die Vorabreservierung erfolgt in Schritten von bis zu 16 GiB. APFS kann
+beim abschließenden Synchronisieren den gesamten reservierten Bereich
+auf die SSD schreiben. Das kann bei mehreren Terabyte über USB Stunden
+dauern, auch wenn der Finder schon die endgültige Dateigröße anzeigt.
+Die SSDs werden nacheinander vorbereitet. Halte die Stromversorgung und
+die Verbindung bis zur Erfolgsmeldung aufrecht. Prüfe danach mit
+`status` die vier Mitglieder und den verfügbaren Platz im Dataset.
+
 ```sh
 ./scripts/fskit-ssds.py inventory
 ./scripts/fskit-ssds.py plan tdas_lab 16384 \
