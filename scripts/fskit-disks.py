@@ -42,6 +42,7 @@ POOL = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,62}")
 MIN_SIZE = 64 * 1024 * 1024
 BLOCK_SIZE = 4096
 WRITES = frozenset(("create", "serve", "snapshot", "scrub"))
+READ_ONLY = frozenset(("status", "serve-ro"))
 
 
 class SelectionError(Exception):
@@ -258,14 +259,16 @@ class Inventory:
         finally:
             os.close(fd)
 
-    def select(self, uuids, write):
+    def select(self, uuids, write, *, degraded=False):
+        require(len(uuids) == (3 if degraded else 4) and (not degraded or not write),
+                "Disk selection requires four members or three for read-only recovery")
         targets = []
         for uuid in uuids:
             matches = self.partitions.get(uuid, [])
             require(len(matches) == 1, f"Expected exactly one GPT partition with UUID {uuid}")
             parent, device = matches[0]
             targets.append((uuid, parent, device))
-        require(len({parent for _, parent, _ in targets}) == 4,
+        require(len({parent for _, parent, _ in targets}) == len(targets),
                 "Each member requires a separate whole disk")
         members = []
         image_files = set()
@@ -336,13 +339,15 @@ class Inventory:
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    result.add_argument("--virtual", action="store_true", help="use four separate HDI images")
+    result.add_argument("--virtual", action="store_true", help="use separate HDI images")
     result.add_argument("--sudo", action="store_true", help="elevate a virtual disk operation")
     commands = result.add_subparsers(dest="operation", required=True)
     for operation in ("plan", "serve", "serve-ro", "status", "snapshot", "scrub", "create"):
         command = commands.add_parser(operation, allow_abbrev=False)
         command.add_argument("pool")
-        command.add_argument("uuids", nargs=4, metavar="UUID")
+        command.add_argument("uuids", nargs=4, metavar="UUID",
+                             help="use '-' in the missing member's slot for read-only recovery"
+                             if operation in READ_ONLY else None)
         if operation == "snapshot":
             command.add_argument("snapshot")
         if operation == "create":
@@ -374,8 +379,14 @@ def execute(args, uid, read, read_images, is_mount, run_backend):
     require(POOL.fullmatch(args.pool) and args.pool not in ("mirror", "raidz", "draid", "spare", "log"),
             "Use a pool name of up to 63 letters, digits, dots, underscores or hyphens, "
             "beginning with a letter")
-    uuids = [partition_uuid(uuid) for uuid in args.uuids]
-    require(len(set(uuids)) == 4, "Specify four different GPT partition UUIDs")
+    require(len(args.uuids) == 4, "Specify all four member slots in order")
+    missing = args.uuids.count("-")
+    require(missing <= 1, "Specify '-' for at most one missing pool member")
+    require(not missing or operation in READ_ONLY,
+            "A missing member is supported only by status and serve-ro")
+    refs = [uuid if uuid == "-" else partition_uuid(uuid) for uuid in args.uuids]
+    uuids = [uuid for uuid in refs if uuid != "-"]
+    require(len(set(uuids)) == len(uuids), "Specify different GPT partition UUIDs")
     require(not args.sudo or args.virtual and operation != "plan",
             "--sudo applies only to virtual disk operations that invoke the broker")
     if operation == "create":
@@ -390,7 +401,8 @@ def execute(args, uid, read, read_images, is_mount, run_backend):
     if getattr(args, "socket", None) is not None:
         flags.extend(("--socket", socket_destination(args.socket, uid)))
     inventory = Inventory(read, read_images, is_mount, args.virtual)
-    members = inventory.select(uuids, write=operation in WRITES or operation == "plan")
+    members = inventory.select(uuids, write=operation in WRITES or operation == "plan",
+                               degraded=bool(missing))
     if operation in ("plan", "create"):
         print(f"Pool {args.pool}")
         for slot, member in enumerate(members, 1):
@@ -399,7 +411,7 @@ def execute(args, uid, read, read_images, is_mount, run_backend):
         print(f"Partition UUIDs  {shlex.join(uuids)}", flush=True)
     if operation == "plan":
         return 0
-    command = [*flags, operation, args.pool, *uuids]
+    command = [*flags, operation, args.pool, *refs]
     if operation == "snapshot":
         command.append(args.snapshot)
     return run_backend(command, sudo=not args.virtual or args.sudo)

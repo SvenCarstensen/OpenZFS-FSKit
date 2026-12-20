@@ -13,5 +13,6 @@ int fskit_test_disk_register(size_t slot, int fd);
 const char *fskit_test_disk_path(size_t slot);
 void fskit_test_disk_renumber(void);
 uint64_t fskit_test_disk_write_requests(void);
+uint64_t fskit_test_disk_read_requests(size_t slot);
 
 #endif

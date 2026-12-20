@@ -55,7 +55,7 @@ make check-fskit-disks
 ```
 
 For physical media, read the [device guide](tests/fskit/DISKS.md).
-Selection requires four distinct unmounted TerraMaster USB SSDs identified
+For writable access, select four distinct unmounted TerraMaster USB SSDs
 by partition UUID. The physical workflow invokes a small opener through
 sudo. It links only system frameworks, opens the selected character
 devices with exclusive locks and permanently drops privileges before
@@ -66,10 +66,16 @@ The service obtains Disk Arbitration claims and verifies the open devices
 against the live IORegistry. Creation requires explicit confirmation
 and zeroed label areas. Writable import checks the pool read-only first,
 including its topology and the marker in the metadata object set.
-Device cache flush must succeed under the service account. All four
-members must be present. Replacement and degraded recovery are currently
-limited to the file workflow. A persistent storage error can suspend pool
-I/O. No automated disk recovery or restart policy is provided.
+Device cache flush must succeed under the service account.
+
+If one member of an exported pool is missing, substitute a single
+`-` for its UUID in `status` or `serve-ro`. The three survivors must
+be readable and distinct. The service validates their labels, locates
+the missing member by GUID and opens the pool read-only. Copy the data
+out before attempting repairs. All writes still require four healthy
+members. Replacement and resilvering are limited to the file workflow.
+A persistent storage error can suspend pool I/O. There is no automated
+disk recovery or restart policy.
 
 ## Try a disposable pool
 

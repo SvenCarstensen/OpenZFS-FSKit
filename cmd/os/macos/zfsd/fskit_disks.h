@@ -12,11 +12,14 @@ typedef struct fskit_disk {
 	uint64_t parent;
 	dev_t device;
 	int fd;
+	bool omitted;
 } fskit_disk_t;
 
-/* Resolve all UUIDs in the live IORegistry. There is no path fallback. */
-int fskit_disk_resolve(char *const *, bool, bool, fskit_disk_t *);
-int fskit_disk_check(const fskit_disk_t *, int);
+/* Resolve UUIDs in the live IORegistry. For read-only requests, one slot may
+ * be explicitly omitted with "-". Every supplied UUID must resolve. */
+int fskit_disk_resolve(char *const *refs, bool image, bool opened,
+    bool read_only, fskit_disk_t *set);
+int fskit_disk_check(const fskit_disk_t *media, int fd, bool read_only);
 int fskit_disk_claim(const fskit_disk_t *);
 void fskit_disk_release(void);
 #endif

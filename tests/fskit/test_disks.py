@@ -83,6 +83,16 @@ class Fixture:
                 ],
             })
 
+    def detach(self, parent):
+        disk = next(entry for entry in self.listing if entry["DeviceIdentifier"] == parent)
+        self.listing.remove(disk)
+        self.eligible.remove(parent)
+        for device in (parent, *(entry["DeviceIdentifier"] for entry in disk["Partitions"])):
+            self.all_devices.remove(device)
+            del self.details[device]
+        self.images = [image for image in self.images
+                       if image["system-entities"][0]["dev-entry"] != f"/dev/{parent}"]
+
     def read(self, *args):
         self.calls.append(args)
         if args == ("list", "-plist"):
@@ -242,6 +252,75 @@ class SelectionTests(unittest.TestCase):
         self.reject("writable media", "serve")
         self.assertEqual(self.fixture.run("serve-ro")[0], 7)
 
+    def test_readonly_recovery_preserves_each_missing_slot(self):
+        for operation in ("status", "serve-ro"):
+            for slot in range(4):
+                with self.subTest(operation=operation, slot=slot):
+                    fixture = Fixture()
+                    missing = f"disk{slot + 10}"
+                    fixture.detach(missing)
+                    refs = fixture.uuids.copy()
+                    refs[slot] = "-"
+                    result, _ = fixture.run(operation, uuids=[ref.lower() for ref in refs])
+                    self.assertEqual(result, 7)
+                    self.assertEqual(fixture.broker, [([operation, "tdas", *refs], True)])
+                    queried = {call[2] for call in fixture.calls if call[:2] == ("info", "-plist")}
+                    self.assertEqual(queried, set(fixture.details))
+
+    def test_explicit_missing_slot_excludes_even_a_listed_partition(self):
+        self.fixture.details["disk10s1"]["MountPoint"] = "/Volumes/Synthetic"
+        self.reject("mounted volume", "status")
+        self.fixture.calls.clear()
+        refs = ["-", *self.fixture.uuids[1:]]
+        self.assertEqual(self.fixture.run("status", uuids=refs)[0], 7)
+        self.assertNotIn(("info", "-plist", "disk10"), self.fixture.calls)
+        self.assertNotIn(("info", "-plist", "disk10s1"), self.fixture.calls)
+
+    def test_rejects_missing_marker_on_other_operations_before_inventory(self):
+        refs = self.fixture.uuids[:3] + ["-"]
+        for operation, suffix in (("plan", ()), ("serve", ()), ("scrub", ()),
+                                  ("snapshot", ("vor-test",)),
+                                  ("create", ("--confirm-destroy",))):
+            with self.subTest(operation=operation):
+                self.reject("only by status and serve-ro", operation, uuids=refs, suffix=suffix)
+        self.assertEqual(self.fixture.calls, [])
+
+    def test_rejects_multiple_markers_or_invalid_survivor_uuid_before_inventory(self):
+        first, second, third, fourth = self.fixture.uuids
+        for operation in ("status", "serve-ro"):
+            for refs, error in (
+                (["-", second, "-", fourth], "at most one missing"),
+                ([first, second.lower(), second, "-"], "different GPT partition UUIDs"),
+                (["-", second, third, "disk13s1"], "nonzero GPT partition UUID"),
+                ([first, "-", third, str(UUID(int=0))], "nonzero GPT partition UUID"),
+            ):
+                with self.subTest(operation=operation, refs=refs):
+                    self.reject(error, operation, uuids=refs)
+        self.assertEqual(self.fixture.calls, [])
+
+    def test_never_implicitly_skips_an_unavailable_uuid(self):
+        self.fixture.detach("disk11")
+        for operation in ("status", "serve-ro"):
+            with self.subTest(operation=operation):
+                self.reject("exactly one GPT partition", operation)
+                self.reject("exactly one GPT partition", operation,
+                            uuids=[*self.fixture.uuids[:3], "-"])
+
+    def test_degraded_selection_rechecks_survivor_identity_and_separation(self):
+        refs = self.fixture.uuids[:3] + ["-"]
+        original = self.fixture.details["disk10s1"]
+        for changes, error in (
+            ({"DeviceNode": "/dev/rdisk10s1"}, "identity"),
+            ({"DiskUUID": self.fixture.uuids[3]}, "matching UUID"),
+            ({"MountPoint": "/Volumes/Synthetic"}, "mounted volume"),
+        ):
+            with self.subTest(changes=changes):
+                self.fixture.details["disk10s1"] = dict(original, **changes)
+                self.reject(error, "serve-ro", uuids=refs)
+        self.fixture.details["disk10s1"] = original
+        duplicate = self.fixture.add_partition("disk10", 2, 20)
+        self.reject("separate whole disk", "serve-ro", uuids=[*refs[:2], duplicate, "-"])
+
 
 class VirtualTests(unittest.TestCase):
     def setUp(self):
@@ -265,6 +344,19 @@ class VirtualTests(unittest.TestCase):
         self.assertEqual(self.run_virtual("status", prefix=("--sudo",))[0], 7)
         command = ["--virtual", "status", "tdas", *self.fixture.uuids]
         self.assertEqual(self.fixture.broker, [(command, False), (command, True)])
+
+    def test_virtual_recovery_requires_three_distinct_verified_images(self):
+        self.fixture.detach("disk11")
+        refs = self.fixture.uuids.copy()
+        refs[1] = "-"
+        self.assertEqual(self.fixture.run("serve-ro", prefix=("--virtual",), uuids=refs)[0], 7)
+        self.assertEqual(self.fixture.broker, [(["--virtual", "serve-ro", "tdas", *refs], False)])
+        self.assertEqual(self.local.call_count, 3)
+        self.fixture.broker.clear()
+        self.fixture.images[1]["image-path"] = self.fixture.images[0]["image-path"]
+        with self.assertRaisesRegex(disks.SelectionError, "separate image file"):
+            self.fixture.run("serve-ro", prefix=("--virtual",), uuids=refs)
+        self.assertEqual(self.fixture.broker, [])
 
     def test_virtual_requires_diskutil_and_hdiutil(self):
         with self.assertRaisesRegex(disks.SelectionError, "TerraMas"):

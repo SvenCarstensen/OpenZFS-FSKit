@@ -418,9 +418,18 @@ show_vdev(nvlist_t *node, int level)
 	vdev_stat_t *vs = (vdev_stat_t *)values;
 	if (nvlist_lookup_string(node, ZPOOL_CONFIG_PATH, &path))
 		path = "";
+	const char *state = "UNHEALTHY";
+	if (vs->vs_state == VDEV_STATE_HEALTHY)
+		state = "ONLINE";
+	else if (vs->vs_state == VDEV_STATE_DEGRADED)
+		state = "DEGRADED";
+	if (disk_fds && !strcmp(type, VDEV_TYPE_DISK) &&
+	    !strcmp(path, ZFS_FSKIT_DISK_MISSING_PATH)) {
+		path = "-";
+		state = "UNAVAIL";
+	}
 	printf("%*s%s %s %s read=%llu write=%llu checksum=%llu\n", level,
-	    "", type, path, vs->vs_state == VDEV_STATE_HEALTHY ? "ONLINE" :
-	    "UNHEALTHY", (unsigned long long)vs->vs_read_errors,
+	    "", type, path, state, (unsigned long long)vs->vs_read_errors,
 	    (unsigned long long)vs->vs_write_errors,
 	    (unsigned long long)vs->vs_checksum_errors);
 	uint64_t ashift;
@@ -547,7 +556,7 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 }
 
 /* No path or executable is accepted as a disk capability. Recheck the
- * four inherited device descriptors and claims under the service UID. */
+ * inherited device descriptors and claims under the service UID. */
 static int
 disk_request(int argc, char **argv)
 {
@@ -566,20 +575,28 @@ disk_request(int argc, char **argv)
 	fskit_disk_t set[FSKIT_DISKS], again[FSKIT_DISKS];
 	int fds[FSKIT_DISKS];
 	const char *paths[FSKIT_DISKS];
-	int err = fskit_disk_resolve(argv + 4, image, true, set);
-	if (err)
-		return (err);
 	for (int i = 0; i < FSKIT_DISKS; i++) {
+		if (!strcmp(argv[i + 4], "-")) {
+			if (!read_only || strcmp(argv[i + 8], "-1"))
+				return (EINVAL);
+			fds[i] = -1;
+			continue;
+		}
 		char *end;
 		long n = strtol(argv[i + 8], &end, 10);
 		if (n < 3 || n > INT_MAX || *end)
 			return (EINVAL);
 		fds[i] = (int)n;
-		if ((err = fskit_disk_check(&set[i], fds[i])) != 0)
+	}
+	int err = fskit_disk_resolve(argv + 4, image, true, read_only, set);
+	if (err)
+		return (err);
+	for (int i = 0; i < FSKIT_DISKS; i++) {
+		if ((err = fskit_disk_check(&set[i], fds[i], read_only)) != 0)
 			return (err);
-		if (fcntl(fds[i], F_SETFD, FD_CLOEXEC))
+		if (fds[i] >= 0 && fcntl(fds[i], F_SETFD, FD_CLOEXEC))
 			return (errno);
-		paths[i] = set[i].path;
+		paths[i] = set[i].omitted ? NULL : set[i].path;
 	}
 	if (serving) {
 		struct sigaction sa = { .sa_handler = terminate_service };
@@ -589,13 +606,13 @@ disk_request(int argc, char **argv)
 	}
 	err = fskit_disk_claim(set);
 	if (!err)
-		err = fskit_disk_resolve(argv + 4, image, true, again);
+		err = fskit_disk_resolve(argv + 4, image, true, read_only, again);
 	for (int i = 0; i < FSKIT_DISKS && !err; i++) {
 		if (set[i].parent != again[i].parent ||
 		    set[i].partition != again[i].partition)
 			err = ENODEV;
 		else
-			err = fskit_disk_check(&again[i], fds[i]);
+			err = fskit_disk_check(&again[i], fds[i], read_only);
 	}
 	if (!err && stopping)
 		err = EINTR;
@@ -607,7 +624,8 @@ disk_request(int argc, char **argv)
 		disk_fds = NULL;
 	}
 	for (int i = 0; i < FSKIT_DISKS; i++)
-		close(fds[i]);
+		if (fds[i] >= 0)
+			close(fds[i]);
 	fskit_disk_release();
 	return (err);
 }

@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -154,16 +155,26 @@ done:
 }
 
 int
-fskit_disk_resolve(char *const *refs, bool image, bool opened, fskit_disk_t *set)
+fskit_disk_resolve(char *const *refs, bool image, bool opened,
+    bool read_only, fskit_disk_t *set)
 {
 	io_iterator_t iterator;
 	uuid_t ids[FSKIT_DISKS];
+	bool omitted = false;
 	memset(set, 0, sizeof (*set) * FSKIT_DISKS);
 	for (int i = 0; i < FSKIT_DISKS; i++) {
+		set[i].fd = -1;
+		if (!strcmp(refs[i], "-")) {
+			if (!read_only || omitted)
+				return (EINVAL);
+			omitted = true;
+			set[i].omitted = true;
+			continue;
+		}
 		if (uuid_parse(refs[i], ids[i]) || uuid_is_null(ids[i]))
 			return (EINVAL);
 		for (int j = 0; j < i; j++)
-			if (!uuid_compare(ids[i], ids[j]))
+			if (!set[j].omitted && !uuid_compare(ids[i], ids[j]))
 				return (EINVAL);
 	}
 	if (IOServiceGetMatchingServices(kIOMainPortDefault,
@@ -180,7 +191,7 @@ fskit_disk_resolve(char *const *refs, bool image, bool opened, fskit_disk_t *set
 		    CFStringGetCString(value, text, sizeof (text), kCFStringEncodingASCII) &&
 		    !uuid_parse(text, found)) {
 			for (int i = 0; i < FSKIT_DISKS; i++) {
-				if (uuid_compare(ids[i], found))
+				if (set[i].omitted || uuid_compare(ids[i], found))
 					continue;
 				err = set[i].partition ? EEXIST :
 				    inspect(media, image, opened, &set[i]);
@@ -195,19 +206,29 @@ fskit_disk_resolve(char *const *refs, bool image, bool opened, fskit_disk_t *set
 		err = EAGAIN;
 	IOObjectRelease(iterator);
 	for (int i = 0; !err && i < FSKIT_DISKS; i++) {
+		if (set[i].omitted)
+			continue;
 		if (!set[i].parent || !set[i].partition)
 			return (ENODEV);
 		for (int j = 0; j < i; j++)
-			if (set[j].parent == set[i].parent ||
-			    set[j].device == set[i].device)
+			if (!set[j].omitted &&
+			    (set[j].parent == set[i].parent ||
+			    set[j].device == set[i].device))
 				return (EINVAL);
 	}
 	return (err);
 }
 
 int
-fskit_disk_check(const fskit_disk_t *media, int fd)
+fskit_disk_check(const fskit_disk_t *media, int fd, bool read_only)
 {
+	if (media->omitted)
+		return (read_only && fd == -1 ? 0 : EINVAL);
+	int flags = fcntl(fd, F_GETFL);
+	if (flags < 0)
+		return (errno);
+	if ((flags & O_ACCMODE) != (read_only ? O_RDONLY : O_RDWR))
+		return (EACCES);
 	struct stat st;
 	if (fstat(fd, &st) || !S_ISCHR(st.st_mode) ||
 	    st.st_rdev != media->device)
@@ -250,6 +271,8 @@ fskit_disk_claim(const fskit_disk_t *set)
 	DASessionSetDispatchQueue(session,
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
 	for (int i = 0; i < FSKIT_DISKS; i++) {
+		if (set[i].omitted)
+			continue;
 		disks[i] = DADiskCreateFromBSDName(NULL, session, set[i].path + 6);
 		if (!disks[i])
 			return (ENODEV);

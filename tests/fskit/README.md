@@ -36,7 +36,9 @@ standard suite. The [disk pool test](test_disk_pool.c) links a test-only
 macOS library to simulate four 4 KiB devices backed by new private files.
 It checks descriptor identity, alignment, refusal to overwrite existing
 data, and reimport after the simulated devices are reordered and renumbered.
-It counts write attempts during read-only sessions. The app, service and
+It omits each of the four members in turn, reads back 131,083 bytes,
+and counts writes and requests to the missing device during each
+read-only session. The app, service and
 device opener have no dependency on that test library.
 
 The optional target below attaches four temporary GPT disk
@@ -61,7 +63,8 @@ The callback tests invoke FSKit directly. The live test supplies the task
 options and mutable buffer in process. There was no signed ExtensionKit
 installation, App Group sandbox validation, kernel-managed item receipt,
 Finder mount or independent OpenZFS compatibility test. The automated suite
-uses no physical SSDs as targets. The direct-device path currently requires
-all four members. The destructive failure tests cover file vdevs only.
+uses no physical SSDs as targets. Direct writes require all four
+members. Three-member imports allow read-only access. The destructive
+failure and replacement tests cover file vdevs only.
 The SDK reports deprecated FSKit Operations protocols. The build retains
 them for the existing block-resource client. This is a development result.

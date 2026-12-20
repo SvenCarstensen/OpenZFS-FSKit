@@ -22,7 +22,8 @@ usage(void)
 {
 	errx(2, "usage: zfs-fskit-disks [--virtual] [--confirm-destroy] "
 	    "[--socket PATH] create|status|serve|serve-ro|scrub|snapshot "
-	    "POOL UUID1 UUID2 UUID3 UUID4 [SNAP]");
+	    "POOL UUID1 UUID2 UUID3 UUID4 [SNAP]\n"
+	    "For status and serve-ro, replace one missing member UUID with -.");
 }
 
 /* This is never installed setuid. Allow sudo on behalf of an ordinary
@@ -91,30 +92,32 @@ main(int argc, char **argv)
 	    (!create && !snapshot && !serving && !readonly && strcmp(op, "scrub")))
 		usage();
 	fskit_disk_t before[FSKIT_DISKS], after[FSKIT_DISKS];
-	int rc = fskit_disk_resolve(refs, image, false, before);
+	int rc = fskit_disk_resolve(refs, image, false, readonly, before);
 	if (rc)
-		errc(1, rc, "selection failed, need four idle, distinct ZFS partitions");
+		errc(1, rc, "cannot select the requested idle, distinct ZFS partitions");
 	char inherited[FSKIT_DISKS][24];
 	for (int i = 0; i < FSKIT_DISKS; i++) {
-		int flags = (readonly ? O_RDONLY : O_RDWR) |
-		    O_NOFOLLOW_ANY | O_EXLOCK | O_EXCL | O_NONBLOCK;
-		int fd = open(before[i].path, flags);
-		if (fd < 0)
-			err(1, "cannot exclusively open member %d", i + 1);
-		before[i].fd = fd;
-		rc = fskit_disk_check(&before[i], fd);
-		if (rc || fd <= STDERR_FILENO)
-			errc(1, rc ? rc : EBADF, "device identity or lock");
-		snprintf(inherited[i], sizeof (inherited[i]), "%d", fd);
+		if (!before[i].omitted) {
+			int flags = (readonly ? O_RDONLY : O_RDWR) |
+			    O_NOFOLLOW_ANY | O_EXLOCK | O_EXCL | O_NONBLOCK;
+			int fd = open(before[i].path, flags);
+			if (fd < 0)
+				err(1, "cannot exclusively open member %d", i + 1);
+			before[i].fd = fd;
+			rc = fskit_disk_check(&before[i], fd, readonly);
+			if (rc || fd <= STDERR_FILENO)
+				errc(1, rc ? rc : EBADF, "device access, identity or lock");
+		}
+		snprintf(inherited[i], sizeof (inherited[i]), "%d", before[i].fd);
 	}
 	drop_privileges(uid);
-	rc = fskit_disk_resolve(refs, image, true, after);
+	rc = fskit_disk_resolve(refs, image, true, readonly, after);
 	if (rc)
 		errc(1, rc, "selection changed after opening");
 	for (int i = 0; i < FSKIT_DISKS; i++)
 		if (before[i].partition != after[i].partition ||
 		    before[i].parent != after[i].parent ||
-		    fskit_disk_check(&after[i], before[i].fd))
+		    fskit_disk_check(&after[i], before[i].fd, readonly))
 			errx(1, "media changed after opening");
 
 	char executable[PATH_MAX], path[PATH_MAX], endpoint[PATH_MAX];

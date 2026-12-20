@@ -32,6 +32,7 @@ static const char *const paths[][FSKIT_TEST_DISKS] = {
 static struct stat fixtures[FSKIT_TEST_DISKS];
 static atomic_uint numbering;
 static atomic_uint_fast64_t write_requests;
+static atomic_uint_fast64_t read_requests[FSKIT_TEST_DISKS];
 
 int
 fskit_test_disk_register(size_t slot, int fd)
@@ -66,6 +67,12 @@ uint64_t
 fskit_test_disk_write_requests(void)
 {
 	return (atomic_load(&write_requests));
+}
+
+uint64_t
+fskit_test_disk_read_requests(size_t slot)
+{
+	return (atomic_load(&read_requests[slot]));
 }
 
 static bool
@@ -113,6 +120,7 @@ disk_stat(const char *path, struct stat *st)
 	for (size_t slot = 0; slot < FSKIT_TEST_DISKS; slot++) {
 		if (fixtures[slot].st_ino != 0 &&
 		    strcmp(path, fskit_test_disk_path(slot)) == 0) {
+			(void) atomic_fetch_add(&read_requests[slot], 1);
 			*st = fixtures[slot];
 			raw_stat(st, slot);
 			return (0);
@@ -189,9 +197,13 @@ mock_pread(int fd, void *buf, size_t length, off_t offset)
 	struct stat st;
 	if (fstat(fd, &st) != 0)
 		return (-1);
-	if (fixture_slot(&st) < FSKIT_TEST_DISKS && !sector_io(length, offset)) {
-		errno = EINVAL;
-		return (-1);
+	size_t slot = fixture_slot(&st);
+	if (slot < FSKIT_TEST_DISKS) {
+		(void) atomic_fetch_add(&read_requests[slot], 1);
+		if (!sector_io(length, offset)) {
+			errno = EINVAL;
+			return (-1);
+		}
 	}
 	return (pread(fd, buf, length, offset));
 }

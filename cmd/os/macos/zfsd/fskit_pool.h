@@ -30,6 +30,8 @@ int fskit_pool_import_readonly(const char *pool,
  * partition descriptors. The caller retains ownership of its descriptors
  * and claims and must keep the claims until the pool is exported.
  * The descriptors must be O_RDWR for writes or O_RDONLY for read-only use.
+ * A read-only import also accepts three survivors with exactly one NULL
+ * path paired with fd -1. The labels identify the missing member by GUID.
  */
 int fskit_pool_open_disks(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS],

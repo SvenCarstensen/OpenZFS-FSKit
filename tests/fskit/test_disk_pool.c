@@ -41,7 +41,7 @@ static const off_t image_size = 128 * 1024 * 1024;
 static unsigned char payload[128 * 1024 + 11];
 
 static void
-check_status(const char *const paths[FSKIT_TEST_DISKS])
+check_status(const char *const paths[FSKIT_TEST_DISKS], size_t missing)
 {
 	nvlist_t *status, *root, **top, **leaves;
 	uint_t count;
@@ -61,10 +61,23 @@ check_status(const char *const paths[FSKIT_TEST_DISKS])
 	REQUIRE(count == FSKIT_TEST_DISKS);
 	for (size_t i = 0; i < count; i++) {
 		const char *type, *path;
+		uint64_t *stats;
+		uint_t nstats;
+
 		CHECK(nvlist_lookup_string(leaves[i], ZPOOL_CONFIG_TYPE, &type), 0);
 		REQUIRE(strcmp(type, VDEV_TYPE_DISK) == 0);
 		CHECK(nvlist_lookup_string(leaves[i], ZPOOL_CONFIG_PATH, &path), 0);
-		REQUIRE(strcmp(path, paths[i]) == 0);
+		CHECK(nvlist_lookup_uint64_array(leaves[i], ZPOOL_CONFIG_VDEV_STATS,
+		    &stats, &nstats), 0);
+		REQUIRE(nstats > offsetof(vdev_stat_t, vs_state) / sizeof (uint64_t));
+		const vdev_stat_t *vdev = (const vdev_stat_t *)stats;
+		if (i == missing) {
+			REQUIRE(strcmp(path, ZFS_FSKIT_DISK_MISSING_PATH) == 0);
+			REQUIRE(vdev->vs_state < VDEV_STATE_DEGRADED);
+		} else {
+			REQUIRE(strcmp(path, paths[i]) == 0);
+			REQUIRE(vdev->vs_state == VDEV_STATE_HEALTHY);
+		}
 	}
 	nvlist_free(status);
 }
@@ -75,12 +88,21 @@ check_admission(const char *const paths[FSKIT_TEST_DISKS],
 {
 	int mismatched[] = { fds[0], fds[0], fds[2], fds[3] };
 	int unregistered[] = { fds[0], dirfd, fds[2], fds[3] };
+	const char *omission[] = { paths[0], NULL, paths[2], paths[3] };
+	int three[] = { fds[0], -1, fds[2], fds[3] };
 
 	CHECK(fskit_pool_create(pool, paths), EINVAL);
 	CHECK(fskit_pool_open_disks(pool, paths, NULL, 1, 0), EINVAL);
 	CHECK(fskit_pool_open_disks(pool, paths, fds, 1, 1), EINVAL);
 	CHECK(fskit_pool_open_disks(pool, paths, mismatched, 1, 0), EPERM);
 	CHECK(fskit_pool_open_disks(pool, paths, unregistered, 1, 0), EPERM);
+	CHECK(fskit_pool_open_disks(pool, omission, three, 1, 0), EINVAL);
+	CHECK(fskit_pool_open_disks(pool, omission, three, 0, 0), EINVAL);
+	CHECK(fskit_pool_open_disks(pool, omission, fds, 0, 1), EINVAL);
+	CHECK(fskit_pool_open_disks(pool, paths, three, 0, 1), EINVAL);
+	const char *two_omissions[] = { NULL, NULL, paths[2], paths[3] };
+	int two[] = { -1, -1, fds[2], fds[3] };
+	CHECK(fskit_pool_open_disks(pool, two_omissions, two, 0, 1), EINVAL);
 	REQUIRE(fskit_test_disk_write_requests() == 0);
 
 	unsigned char sector[FSKIT_TEST_SECTOR_BYTES] = { 1 };
@@ -128,6 +150,49 @@ write_payload(void)
 	CHECK(zfs_fskit_sync(pool), 0);
 }
 
+static void
+verify_readonly(void)
+{
+	uint64_t root, obj;
+	size_t count;
+
+	verify_payload();
+	CHECK(fskit_pool_snapshot(pool, "reject"), EROFS);
+	CHECK(fskit_pool_scrub(pool), EROFS);
+	CHECK(zfs_fskit_root_obj(pool, &root), 0);
+	CHECK(zfs_fskit_lookup(pool, root, "payload", &obj), 0);
+	CHECK(zfs_fskit_write(pool, obj, 0, sizeof (payload), payload, &count),
+	    EROFS);
+	CHECK(zfs_fskit_create(pool, root, "reject", S_IFREG | 0600,
+	    getuid(), getgid(), &obj), EROFS);
+}
+
+static void
+check_degraded(const char *const paths[FSKIT_TEST_DISKS],
+    const int fds[FSKIT_TEST_DISKS])
+{
+	const size_t order[] = { 2, 0, 3, 1 };
+	uint64_t writes = fskit_test_disk_write_requests();
+
+	for (size_t missing = 0; missing < FSKIT_TEST_DISKS; missing++) {
+		const char *partial[FSKIT_TEST_DISKS];
+		int partial_fds[FSKIT_TEST_DISKS];
+		for (size_t i = 0; i < FSKIT_TEST_DISKS; i++) {
+			size_t slot = order[i];
+			partial[i] = slot == missing ? NULL : paths[slot];
+			partial_fds[i] = slot == missing ? -1 : fds[slot];
+		}
+
+		uint64_t reads = fskit_test_disk_read_requests(missing);
+		CHECK(fskit_pool_open_disks(pool, partial, partial_fds, 0, 1), 0);
+		check_status(paths, missing);
+		verify_readonly();
+		CHECK(fskit_pool_export(pool), 0);
+		REQUIRE(fskit_test_disk_read_requests(missing) == reads);
+		REQUIRE(fskit_test_disk_write_requests() == writes);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -158,7 +223,7 @@ main(int argc, char **argv)
 	CHECK(fskit_pool_init(), 0);
 	check_admission(paths, fds, dirfd);
 	CHECK(fskit_pool_open_disks(pool, paths, fds, 1, 0), 0);
-	check_status(paths);
+	check_status(paths, FSKIT_TEST_DISKS);
 	write_payload();
 	CHECK(fskit_pool_snapshot(pool, "ready"), 0);
 	CHECK(fskit_pool_scrub(pool), 0);
@@ -174,7 +239,7 @@ main(int argc, char **argv)
 	const char *reordered[] = { paths[2], paths[1], paths[3], paths[0] };
 	int reordered_fds[] = { fds[2], fds[1], fds[3], fds[0] };
 	CHECK(fskit_pool_open_disks(pool, reordered, reordered_fds, 0, 0), 0);
-	check_status(paths);
+	check_status(paths, FSKIT_TEST_DISKS);
 	verify_payload();
 	CHECK(fskit_pool_export(pool), 0);
 	CHECK(fskit_pool_open_disks(pool, paths, fds, 0, 1), EACCES);
@@ -187,20 +252,11 @@ main(int argc, char **argv)
 	CHECK(fskit_pool_open_disks(pool, paths, fds, 0, 0), EACCES);
 	uint64_t writes = fskit_test_disk_write_requests();
 	CHECK(fskit_pool_open_disks(pool, paths, fds, 0, 1), 0);
-	check_status(paths);
-	verify_payload();
-	CHECK(fskit_pool_snapshot(pool, "reject"), EROFS);
-	CHECK(fskit_pool_scrub(pool), EROFS);
-	uint64_t root, obj;
-	size_t count;
-	CHECK(zfs_fskit_root_obj(pool, &root), 0);
-	CHECK(zfs_fskit_lookup(pool, root, "payload", &obj), 0);
-	CHECK(zfs_fskit_write(pool, obj, 0, sizeof (payload), payload, &count),
-	    EROFS);
-	CHECK(zfs_fskit_create(pool, root, "reject", S_IFREG | 0600,
-	    getuid(), getgid(), &obj), EROFS);
+	check_status(paths, FSKIT_TEST_DISKS);
+	verify_readonly();
 	CHECK(fskit_pool_export(pool), 0);
 	REQUIRE(fskit_test_disk_write_requests() == writes);
+	check_degraded(paths, fds);
 	fskit_pool_fini();
 
 	for (size_t i = 0; i < FSKIT_TEST_DISKS; i++)

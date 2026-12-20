@@ -172,9 +172,12 @@ class VirtualDiskTests(unittest.TestCase):
             image.path.unlink()
         self.work.rmdir()
 
-    def operator_args(self, operation, *args):
+    def operator_args(self, operation, *args, missing_slot=None):
+        refs = [image.partition_uuid for image in self.images]
+        if missing_slot is not None:
+            refs[missing_slot] = "-"
         return [sys.executable, "-B", ROOT / "scripts" / "fskit-disks.py", "--virtual",
-                operation, self.pool, *(image.partition_uuid for image in self.images), *args]
+                operation, self.pool, *refs, *args]
 
     @staticmethod
     def stop(process):
@@ -202,14 +205,16 @@ class VirtualDiskTests(unittest.TestCase):
         self.assertEqual(result, expected, diagnostics(text))
         return text
 
-    def operator(self, operation, *args, expected=0):
-        return self.run_tool(self.operator_args(operation, *args), expected)
+    def operator(self, operation, *args, expected=0, missing_slot=None):
+        return self.run_tool(self.operator_args(operation, *args, missing_slot=missing_slot),
+                             expected)
 
     @contextmanager
-    def serving(self, operation):
+    def serving(self, operation, *, missing_slot=None):
         with tempfile.TemporaryFile() as log:
-            process = subprocess.Popen(self.operator_args(operation, "--socket", self.endpoint),
-                                       env=self.env, stdout=log, stderr=log,
+            args = self.operator_args(operation, "--socket", self.endpoint,
+                                      missing_slot=missing_slot)
+            process = subprocess.Popen(args, env=self.env, stdout=log, stderr=log,
                                        stdin=subprocess.DEVNULL, start_new_session=True)
 
             def output():
@@ -238,16 +243,29 @@ class VirtualDiskTests(unittest.TestCase):
     def hashes(self):
         return [digest(image.path) for image in self.images]
 
-    def assert_online(self, *, scrubbed=False):
-        status = self.operator("status")
+    def assert_status(self, *, scrubbed=False, missing_slot=None):
+        status = self.operator("status", missing_slot=missing_slot)
         lines = [line.strip() for line in status.splitlines()]
         self.assertRegex(status, rf"(?m)^{self.pool} guid=[1-9][0-9]* RAIDZ1$")
+        leaves = [line for line in lines if line.startswith("disk ")]
         healthy = [f"disk /dev/r{Path(image.devices[1]).name} ONLINE read=0 write=0 checksum=0"
-                   for image in self.images]
-        self.assertTrue(sorted(line for line in lines if line.startswith("disk ")) ==
-                        sorted(healthy), diagnostics(status))
+                   for slot, image in enumerate(self.images) if slot != missing_slot]
+        if missing_slot is not None:
+            self.assertRegex(status, r"(?m)^root +DEGRADED\b")
+            missing = [line for line in leaves if re.match(r"^disk - UNAVAIL\b", line)]
+            self.assertEqual(len(missing), 1, diagnostics(status))
+            leaves.remove(missing[0])
+        self.assertTrue(sorted(leaves) == sorted(healthy), diagnostics(status))
         if scrubbed:
             self.assertIn("scan scrub finished errors=0 processed=0", lines, diagnostics(status))
+
+    def assert_readonly_rpc(self, *, missing_slot=None):
+        with self.serving("serve-ro", missing_slot=missing_slot):
+            self.remote("verify")
+            denied = self.remote("write", suffix=uuid4().hex, expected=1)
+            self.assertIn(f"returned {errno.EROFS} (", denied)
+            denied = self.remote("remove", expected=1)
+            self.assertIn(f"returned {errno.EROFS} (", denied)
 
     def test_virtual_disk_lifecycle(self):
         for image in self.images:
@@ -260,7 +278,7 @@ class VirtualDiskTests(unittest.TestCase):
         self.assertIn("requires explicit --confirm-destroy", self.operator("create", expected=1))
         self.assertEqual(self.hashes(), blank, "Unconfirmed create changed a fixture")
         self.operator("create", "--confirm-destroy")
-        self.assert_online()
+        self.assert_status()
         created = self.hashes()
         self.assertNotEqual(created, blank, "Pool creation did not change disk images")
         refusal = self.operator("create", "--confirm-destroy", expected=1)
@@ -272,23 +290,37 @@ class VirtualDiskTests(unittest.TestCase):
             self.remote("verify")
         self.operator("snapshot", "virtual-test")
         self.operator("scrub")
-        self.assert_online(scrubbed=True)
+        self.assert_status(scrubbed=True)
 
         for image in reversed(self.images):
             self.detach(image)
         before = self.hashes()
         for image in reversed(self.images):
             self.attach(image)
-        self.assert_online(scrubbed=True)
-        with self.serving("serve-ro"):
-            self.remote("verify")
-            denied = self.remote("write", suffix=uuid4().hex, expected=1)
-            self.assertIn(f"returned {errno.EROFS} (", denied)
-            denied = self.remote("remove", expected=1)
-            self.assertIn(f"returned {errno.EROFS} (", denied)
+        self.assert_status(scrubbed=True)
+        self.assert_readonly_rpc()
         for image in reversed(self.images):
             self.detach(image)
         self.assertEqual(self.hashes(), before, "Read-only imports changed a fixture")
+
+        missing_slot = 1
+        survivors = [image for slot, image in enumerate(self.images) if slot != missing_slot]
+        for image in survivors:
+            self.attach(image)
+        missing_uuid = self.images[missing_slot].partition_uuid
+        self.assertIn(f"Expected exactly one GPT partition with UUID {missing_uuid}",
+                      self.operator("status", expected=1))
+        for operation, args in (("serve", ("--socket", self.endpoint)),
+                                ("create", ("--confirm-destroy",)),
+                                ("snapshot", ("degraded-test",)), ("scrub", ()), ("plan", ())):
+            with self.subTest(operation=operation):
+                output = self.operator(operation, *args, expected=1, missing_slot=missing_slot)
+                self.assertIn("A missing member is supported only by status and serve-ro", output)
+        self.assert_status(missing_slot=missing_slot)
+        self.assert_readonly_rpc(missing_slot=missing_slot)
+        for image in reversed(survivors):
+            self.detach(image)
+        self.assertEqual(self.hashes(), before, "Degraded read-only imports changed a fixture")
 
         for image in self.images:
             self.attach(image)

@@ -50,6 +50,18 @@ set -- UUID1 UUID2 UUID3 UUID4
 erlaubt Schreibzugriffe. Der Dienst läuft im Vordergrund. Beende ihn mit
 `Ctrl-C`, bevor du einen weiteren Poolbefehl ausführst.
 
+Fehlt bei einem bestehenden Pool genau ein Mitglied, kannst du mit
+`status` den Zustand prüfen und über `serve-ro` lesend auf die Daten
+zugreifen. Setze `-` an die ursprüngliche Position der fehlenden
+Partition und gib die drei übrigen GPT-Partitions-UUIDs in ihren
+ursprünglichen Positionen an. Jeder andere Befehl erfordert vier
+verfügbare Mitglieder. Das Beispiel lässt Mitglied 2 aus.
+
+```sh
+./scripts/fskit-disks.py status tdas_lab UUID1 - UUID3 UUID4
+./scripts/fskit-disks.py serve-ro tdas_lab UUID1 - UUID3 UUID4
+```
+
 Für den Zugriff mit `zfs-fskit-files` können `serve` und `serve-ro` einen
 lokalen Unix-Socket öffnen. Der kanonische absolute Pfad darf höchstens
 103 Byte lang sein. Sein übergeordnetes Verzeichnis muss existieren, dir
@@ -66,12 +78,13 @@ den ausgegebenen Pfad.
 
 ## Virtueller Testbetrieb
 
-Setze `--virtual` vor den Befehl für vier getrennte HDI-Testimages mit
-passenden GPT-Partitionen. Die Images müssen als lokale reguläre Dateien
-vorliegen und mit `hdiutil attach -nomount` verbunden sein. Die Auswahl
-gleicht die GPT- und Geräteinformationen aus `diskutil` mit der Zuordnung
-in `hdiutil` ab. Der Gerätebroker läuft standardmäßig mit deiner normalen
-Benutzerkennung. Falls die Zugriffsrechte der virtuellen Gerätedateien
+Setze `--virtual` vor den Befehl für getrennte HDI-Testimages mit
+passenden GPT-Partitionen. Für den Lesezugriff mit einem ausdrücklich
+fehlenden Mitglied genügen drei Images. Die Images müssen als lokale
+reguläre Dateien vorliegen und mit `hdiutil attach -nomount` verbunden sein.
+Die Auswahl gleicht die GPT- und Geräteinformationen aus `diskutil` mit der
+Zuordnung in `hdiutil` ab. Der Gerätebroker läuft standardmäßig mit deiner
+normalen Benutzerkennung. Falls die Zugriffsrechte der virtuellen Gerätedateien
 es erfordern, setze zusätzlich `--sudo` vor den Befehl.
 
 ```sh
