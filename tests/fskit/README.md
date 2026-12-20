@@ -128,6 +128,13 @@ Run `tests/fskit/test_menu.sh` for the menu's inventory, status and request
 logic using synthetic inputs. These tests run without launching the menu,
 executing its pool commands or accessing real devices or status files.
 
+Build 2416 runs interactive commands in the invoking terminal's foreground
+process group. The menu and CLI tests open private pseudo-terminals and
+exercise synthetic prompts, input, inherited and captured output, large
+writes and child exit status. These checks do not request administrator
+access. The regression covers a stalled password prompt observed when
+Foundation started the child in a background process group.
+
 The arm64 installer was also signed with Developer ID through Xcode.
 The host, extension and service profiles authorized all devices. The
 installer and nested host both passed ticket validation and Gatekeeper

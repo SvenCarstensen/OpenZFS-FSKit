@@ -53,6 +53,12 @@ struct Tools: Sendable {
     func record(_ pool: String) throws -> PoolRecord {
         try JSONDecoder().decode(PoolRecord.self, from: capture(cli, ["inspect",pool])).checked(pool)
     }
+
+    func runCLI(_ arguments: [String], capture: Bool) throws -> Data {
+        let result = try runForeground(cli.path, arguments, capture: capture)
+        guard result.status == 0 else { throw PoolFailure("zfs-fskit (\(result.status))") }
+        return result.output
+    }
 }
 
 struct Pending: Decodable, Sendable {
@@ -162,13 +168,9 @@ struct Session {
     func connect() throws {
         try checkAbsent()
         let sudo = URL(fileURLWithPath: "/usr/bin/sudo")
-        let authorization = Process()
-        authorization.executableURL = sudo
-        authorization.arguments = ["-v"]
-        try authorization.run()
-        authorization.waitUntilExit()
-        guard authorization.terminationStatus == 0 else { throw PoolFailure("sudo") }
-        let status = String(decoding: try capture(tools.cli, ["zpool","status",pool]), as: UTF8.self)
+        let authorization = try runForeground(sudo.path, ["-v"], capture: false)
+        guard authorization.status == 0 else { throw PoolFailure("sudo") }
+        let status = String(decoding: try tools.runCLI(["zpool","status",pool], capture: true), as: UTF8.self)
         guard status.hasPrefix("\(pool) guid=\(record.guid) RAIDZ1\nroot  ONLINE read=0 write=0 checksum=0\n"),
               status.split(separator:"\n").filter({ $0.contains("disk /dev/rdisk") && $0.hasSuffix(" ONLINE read=0 write=0 checksum=0") }).count == 4,
               try tools.record(pool) == record else { throw PoolFailure(status) }

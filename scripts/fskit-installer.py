@@ -80,8 +80,7 @@ def sign(item, args, suffix=None):
 
 
 def swift(executable, *sources):
-    run("/usr/bin/xcrun", "--sdk", "macosx", "swiftc", "-O",
-        *([] if executable.name == "zfs-fskit" else ["-parse-as-library"]),
+    run("/usr/bin/xcrun", "--sdk", "macosx", "swiftc", "-O", "-parse-as-library",
         "-target", TARGET, *sources, "-o", executable)
     if pkg.mach_archs(executable) != {"arm64"}:
         raise Error(f"Expected an Apple Silicon executable for {executable.name}")
@@ -154,7 +153,7 @@ def build_menu(contents, work, args):
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
     })
-    swift(binaries / "OpenZFSMenu", SOURCES / "EngineStrings.swift",
+    swift(binaries / "OpenZFSMenu", SOURCES / "EngineStrings.swift", SOURCES / "Foreground.swift",
           *sorted((SOURCES / "menu").glob("*.swift")))
     sign(app, args)
 
@@ -174,7 +173,7 @@ def stage(work, args, ids, profiles):
     contents = payload / "Contents"
     cli = contents / "Helpers/FSKitCLI"
     cli.mkdir()
-    swift(cli / "zfs-fskit", SOURCES / "cli/TerraCLI.swift")
+    swift(cli / "zfs-fskit", SOURCES / "Foreground.swift", SOURCES / "cli/TerraCLI.swift")
     tool = args.build_dir / "zfs-fskit-files"
     if not pkg.has_compiled_group(tool, args.app_group):
         raise Error("Rebuild zfs-fskit-files with the matching FSKIT_APP_GROUP")

@@ -86,7 +86,8 @@ enum Request {
 
     static func run(_ args: [String]) throws {
         try validate(args)
-        guard isatty(STDIN_FILENO) == 1, getuid() > 0, getuid() == geteuid() else {
+        guard isatty(STDIN_FILENO) == 1, tcgetpgrp(STDIN_FILENO) == getpgrp(),
+              getuid() > 0, getuid() == geteuid() else {
             throw PoolFailure("Terminal")
         }
         let pool = args[1]
@@ -115,7 +116,7 @@ enum Request {
             } else {
                 let cliArgs = try command(args)
                 if op == "status", let session {
-                    let result = String(decoding: try capture(tools.cli, cliArgs), as: UTF8.self)
+                    let result = String(decoding: try tools.runCLI(cliArgs, capture: true), as: UTF8.self)
                     print(result)
                     guard result.hasPrefix("\(pool) guid=\(session.record.guid) RAIDZ1\nroot  ONLINE "),
                           !result.contains("DEGRADED"), !result.contains("UNAVAIL"),
@@ -124,14 +125,7 @@ enum Request {
                         throw PoolFailure(word("Pool prüfen", "Check pool", "Vérifier le pool", "Revisar el pool"))
                     }
                 } else {
-                    let process = Process()
-                    process.executableURL = tools.cli
-                    process.arguments = cliArgs
-                    try process.run()
-                    process.waitUntilExit()
-                    guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-                        throw PoolFailure("OpenZFS – \(op) (\(process.terminationStatus))")
-                    }
+                    _ = try tools.runCLI(cliArgs, capture: false)
                 }
             }
             try session?.note(op,"done")

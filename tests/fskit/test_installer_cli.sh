@@ -33,13 +33,103 @@ mkdir -m 700 "$TERRACLI_TEST_HOME"
 mkdir -p "$pool_tools" "$cli_tools" "$app/Contents/MacOS" "$bin"
 
 source="$repo/cmd/os/macos/ZFSFSKit/installer/cli/TerraCLI.swift"
-/usr/bin/xcrun swiftc -target arm64-apple-macos27.0 -warnings-as-errors "$source" -o "$fixture/production"
-/usr/bin/xcrun swiftc -target arm64-apple-macos27.0 -warnings-as-errors -DTESTING "$source" -o "$cli"
+foreground="$repo/cmd/os/macos/ZFSFSKit/installer/Foreground.swift"
+swiftc=(/usr/bin/xcrun swiftc -swift-version 6 -target arm64-apple-macos27.0 -warnings-as-errors)
+"${swiftc[@]}" "$source" "$foreground" -o "$fixture/production"
+"${swiftc[@]}" -DTESTING "$source" "$foreground" -o "$cli"
+
+cat > "$fixture/ForegroundProbe.swift" <<'SWIFT'
+import Darwin
+import Foundation
+
+@main
+enum ForegroundProbe {
+    static func main() throws {
+        let literal = ["literal $() ' argument", "", "one\ntwo"]
+        let executable = CommandLine.arguments[0]
+        let args = Array(CommandLine.arguments.dropFirst())
+        if !args.isEmpty {
+            if args == ["signal"] {
+                kill(getpid(), SIGTERM)
+                exit(40)
+            }
+            guard args.count == 5, getpgrp() == Int32(args[1]),
+                  tcgetpgrp(STDIN_FILENO) == getpgrp(), isatty(STDERR_FILENO) == 1,
+                  Array(args.dropFirst(2)) == literal else { exit(41) }
+            if args[0] == "capture" {
+                guard isatty(STDOUT_FILENO) == 0 else { exit(42) }
+                FileHandle.standardError.write(Data("prompt was inherited\n".utf8))
+                guard readLine() == "authorized" else { exit(43) }
+                FileHandle.standardOutput.write(Data(repeating: 65, count: 256 * 1024))
+                exit(0)
+            }
+            guard args[0] == "inherit", isatty(STDOUT_FILENO) == 1 else { exit(44) }
+            print("uncaptured output")
+            exit(17)
+        }
+
+        let group = String(getpgrp())
+        let captured = try runForeground(executable, ["capture", group] + literal, capture: true)
+        guard captured.status == 0, captured.output == Data(repeating: 65, count: 256 * 1024) else { exit(45) }
+        let inherited = try runForeground(executable, ["inherit", group] + literal, capture: false)
+        guard inherited.status == 17, inherited.output.isEmpty else { exit(46) }
+        let signaled = try runForeground(executable, ["signal"], capture: true)
+        guard signaled.status == 128 + SIGTERM else { exit(47) }
+        print("foreground probe passed")
+    }
+}
+SWIFT
+"${swiftc[@]}" "$foreground" "$fixture/ForegroundProbe.swift" -o "$fixture/foreground-probe"
+
+python3 -B - "$fixture/foreground-probe" <<'PYTHON'
+import errno
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+probe = sys.argv[1]
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv(probe, [probe])
+
+output = bytearray()
+deadline = time.monotonic() + 15
+try:
+    while True:
+        now = time.monotonic()
+        if now >= deadline or not select.select([terminal], [], [], deadline - now)[0]:
+            os.killpg(pid, signal.SIGKILL)
+            raise SystemExit(f'Foreground probe timed out: {output!r}')
+        try:
+            chunk = os.read(terminal, 4096)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            break
+        if not chunk:
+            break
+        prompted = b'prompt was inherited' in output
+        output.extend(chunk)
+        if not prompted and b'prompt was inherited' in output:
+            os.write(terminal, b'authorized\n')
+finally:
+    os.close(terminal)
+    _, status = os.waitpid(pid, 0)
+
+if status != 0 or any(marker not in output for marker in (b'uncaptured output', b'foreground probe passed')):
+    raise SystemExit(f'Foreground probe failed with wait status {status}: {output!r}')
+PYTHON
 
 cat > "$TERRACLI_TEST_SUDO" <<'STUB'
 #!/bin/bash
 set -eu
 [[ "$1" == -- && "$2" == "$TERRACLI_TEST_BROKER" ]]
+if [[ "${TERRACLI_TEST_EXPECT_PGROUP:-}" == yes ]]; then
+    [[ "$(/bin/ps -o pgid= -p "$$")" == "$(/bin/ps -o pgid= -p "$PPID")" ]] || exit 78
+fi
 shift
 exec "$@"
 STUB
@@ -246,7 +336,7 @@ match 'Ctrl-C' "$out"
 
 rejected 1 zfs-fskit register testpool "${members[@]}"
 match 'bereits registriert' "$err"
-zpool status testpool > "$out"
+TERRACLI_TEST_EXPECT_PGROUP=yes zpool status testpool > "$out"
 match "testpool guid=$TERRACLI_TEST_GUID RAIDZ1" "$out"
 match 'read=0 write=0 checksum=0' "$out"
 TERRACLI_TEST_HEALTH=DEGRADED zpool list > "$out"

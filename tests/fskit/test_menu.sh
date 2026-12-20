@@ -14,8 +14,61 @@ trap 'exit 1' INT TERM HUP
 
 installer=cmd/os/macos/ZFSFSKit/installer
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
-    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" \
+    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" \
     "$installer/menu/PoolState.swift" "$installer/menu/Sessions.swift" \
     "$installer/menu/Actions.swift" \
     tests/fskit/test_menu.swift -o "$fixture/test-menu"
 "$fixture/test-menu"
+python3 -B - "$fixture/test-menu" <<'PY'
+import errno
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+executable = os.path.abspath(sys.argv[1])
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv(executable, (executable, "--test-foreground"))
+
+deadline = time.monotonic() + 15
+transcript = bytearray()
+sent_input = False
+closed = False
+reaped = False
+try:
+    while True:
+        finished, status = os.waitpid(pid, os.WNOHANG)
+        if finished:
+            reaped = True
+            if status != 0 or not sent_input:
+                raise RuntimeError(f"Foreground test failed ({status}): {transcript.decode(errors='replace')}")
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Foreground test timed out: {transcript.decode(errors='replace')}")
+        ready, _, _ = select.select([] if closed else [terminal], [], [], min(0.1, remaining))
+        if ready:
+            try:
+                output = os.read(terminal, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                output = b""
+            closed = not output
+            transcript.extend(output)
+            if not sent_input and b"foreground child ready" in transcript:
+                os.write(terminal, b"synthetic foreground input\n")
+                sent_input = True
+finally:
+    os.close(terminal)
+    if not reaped:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+print("FSKit menu foreground terminal test passed.")
+PY

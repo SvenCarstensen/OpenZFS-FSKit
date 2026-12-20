@@ -482,7 +482,7 @@ private struct InstalledTools {
             path = [CChar](repeating: 0, count: Int(size))
             guard _NSGetExecutablePath(&path, &size) == 0 else { return nil }
         }
-        guard let executable = path.withUnsafeBufferPointer({ String(validatingUTF8: $0.baseAddress!) }) else { return nil }
+        guard let executable = path.withUnsafeBufferPointer({ $0.baseAddress.flatMap(String.init(validatingCString:)) }) else { return nil }
         return URL(fileURLWithPath: executable).resolvingSymlinksInPath()
     }
 
@@ -598,6 +598,14 @@ private struct Runtime {
     }
 
     func run(_ path: String, arguments: [String], capture: Bool = true) throws -> Data {
+        if path == sudo {
+            let result = try runForeground(path, arguments, capture: capture)
+            guard result.status == 0 else {
+                throw CLIError("\(URL(fileURLWithPath: path).lastPathComponent) ist fehlgeschlagen (Status \(result.status)).",
+                               status: result.status)
+            }
+            return result.output
+        }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: path)
         task.arguments = arguments
@@ -1087,7 +1095,7 @@ private func compatible(_ tool: String, args: [String], commands: Commands) thro
     throw CLIError("Aufruf von \(tool) ungültig oder nicht unterstützt. Siehe \(tool) --help.", status: 2)
 }
 
-private func main() throws -> Int32 {
+private func runCLI() throws -> Int32 {
     guard getuid() != 0, getuid() == geteuid(), getgid() == getegid() else {
         throw CLIError("Starte die CLI als normaler Benutzer. Für eine direkte Broker-Eskalation verwende den installierten zfs-fskit-disks-Aufruf.")
     }
@@ -1136,5 +1144,10 @@ private func reportError(_ error: Error) -> Int32 {
     return status
 }
 
-do { exit(try main()) }
-catch { exit(reportError(error)) }
+@main
+private enum TerraCLI {
+    static func main() {
+        do { exit(try runCLI()) }
+        catch { exit(reportError(error)) }
+    }
+}

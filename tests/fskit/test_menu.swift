@@ -235,9 +235,30 @@ private func testRequests() throws {
                 "a dollar sign, brackets and backslash remain literal")
 }
 
+private func testForeground() throws {
+    let group = getpgrp()
+    try require(tcgetpgrp(STDIN_FILENO) == group, "test requires a private foreground terminal")
+    let result = try runForeground(CommandLine.arguments[0], ["--foreground-child"], capture: true)
+    try require(tcgetpgrp(STDIN_FILENO) == group, "the caller should regain the terminal")
+    try require(result.status == 0 && result.output == Data("foreground input verified\n".utf8),
+                "the foreground child should read from the terminal and return captured output")
+}
+
+private func foregroundChild() throws {
+    try require(tcgetpgrp(STDIN_FILENO) == getpgrp(), "child should own the terminal foreground group")
+    FileHandle.standardError.write(Data("foreground child ready\n".utf8))
+    try require(readLine() == "synthetic foreground input", "child should receive the test input")
+    FileHandle.standardOutput.write(Data("foreground input verified\n".utf8))
+}
+
 @main
 struct MenuTests {
     static func main() throws {
+        switch Array(CommandLine.arguments.dropFirst()) {
+        case ["--test-foreground"]: return try testForeground()
+        case ["--foreground-child"]: return try foregroundChild()
+        default: break
+        }
         let record = try testRecord()
         try testInventory()
         try testRows(record)
