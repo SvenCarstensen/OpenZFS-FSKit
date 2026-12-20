@@ -22,13 +22,13 @@ cleanup() {
     fi
     # Only remove files produced by this run, inside the mktemp directory.
     for file in "$work"/[1-6] "$work"/lost.img "$work"/link "$work"/status "$work"/*.log \
-        "$work"/pool/vdev?.img "$work"/fs/vdev-?.img \
+        "$work"/pool/vdev?.img "$work"/fs/vdev-?.img "$work"/disks/vdev-?.img \
         "$work"/pool/*/vdev?.img; do
         if [ -f "$file" ] || [ -L "$file" ]; then
             rm "$file"
         fi
     done
-    for subdir in "$work"/pool/* "$work"/pool "$work"/fs "$work"; do
+    for subdir in "$work"/pool/* "$work"/pool "$work"/fs "$work"/disks "$work"; do
         if [ -d "$subdir" ]; then
             rmdir "$subdir" || :
         fi
@@ -37,7 +37,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
-mkdir "$work/pool" "$work/fs"
+mkdir "$work/pool" "$work/fs" "$work/disks"
 ./fskit-frontend-test
 ./fskit-activator-test "$work"
 python3 "$suite/test_ssds.py"
@@ -46,6 +46,7 @@ python3 "$suite/test_local.py"
 python3 "$suite/test_sized.py"
 "$suite/test_package.sh" "$PWD"
 ./fskit-pool-test "$work/pool"
+./fskit-disk-pool-test "$work/disks"
 ./fskit-mutations-test "$work/fs"
 
 export ZFS_FSKIT_SOCKET="$work/s"

@@ -66,13 +66,20 @@ app="$work/Relocated App/ZFSFSKit.app"
 extension="$app/Contents/Extensions/ZFSFSKit.appex"
 helper="$app/Contents/Helpers/zfs-fskit-pool.app"
 service="$helper/Contents/MacOS/zfs-fskit-pool"
+broker="$helper/Contents/MacOS/zfs-fskit-disks"
 
 /usr/bin/codesign --verify --deep --strict --all-architectures "$app"
+test -x "$broker"
+test ! -L "$broker"
+test ! -u "$broker"
+test ! -g "$broker"
+/usr/bin/codesign --verify --strict --all-architectures \
+    -R="identifier \"$bundle_id.pool.disks\"" "$broker"
 test "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = "$bundle_id"
 test "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$extension/Contents/Info.plist")" = "$bundle_id.fsext"
 test "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$helper/Contents/Info.plist")" = "$bundle_id.pool"
 test "$(/usr/bin/plutil -extract LSBackgroundOnly raw "$helper/Contents/Info.plist")" = true
-for target in "$app" "$extension" "$helper"; do
+for target in "$app" "$extension" "$helper" "$broker"; do
     test ! -e "$target/Contents/embedded.provisionprofile"
     /usr/bin/codesign -d --verbose=2 "$target" 2>"$work/signature.log"
     grep -q '^Signature=adhoc$' "$work/signature.log"
@@ -107,4 +114,14 @@ done
 "$build_dir/fskit-remote-test" write
 "$build_dir/fskit-remote-test" verify
 stop_service
+
+# The enclosing signatures must reject a broker re-signed after packaging.
+/usr/bin/codesign --force --sign - --timestamp=none --identifier "$bundle_id.modified" "$broker"
+/usr/bin/codesign --verify --strict "$broker"
+for target in "$helper" "$app"; do
+    if /usr/bin/codesign --verify --deep --strict "$target" 2>"$work/modified.log"; then
+        echo "The package accepted the substituted broker signature" >&2
+        exit 1
+    fi
+done
 echo "FSKit package and relocated service tests passed."

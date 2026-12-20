@@ -14,7 +14,7 @@ if BUILD_FSKIT
 
 noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files zfs-fskit-disks
 check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
-	fskit-volume-test fskit-frontend-test fskit-activator-test
+	fskit-volume-test fskit-frontend-test fskit-activator-test fskit-disk-pool-test
 
 fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h
 fskit_volume_test_SOURCES = $(fskit_ui) $(fskit_engine) $(fskit_client) tests/fskit/test_volume.m
@@ -29,13 +29,15 @@ fskit_frontend_test_CPPFLAGS = -DFSKIT -DZFS_FSKIT_NO_EXTENSION_MAIN \
 fskit_frontend_test_OBJCFLAGS = -fobjc-arc
 fskit_frontend_test_LDFLAGS = -framework Foundation -framework FSKit
 
-ZFSFSKitActivator_SOURCES = %D%/ZFSFSKitActivator.m
-ZFSFSKitActivator_CPPFLAGS = -I$(srcdir)/%D% $(fskit_group)
+ZFSFSKitActivator_SOURCES = %D%/ZFSFSKitActivator.m $(fskit_client)
+ZFSFSKitActivator_CPPFLAGS = -I$(srcdir)/%D% -DFSKIT_EXTENSION=1 $(fskit_group)
+ZFSFSKitActivator_CFLAGS = -Wall -Wextra -std=gnu99
 ZFSFSKitActivator_OBJCFLAGS = -fobjc-arc
 ZFSFSKitActivator_LDFLAGS = -framework Foundation -framework FSKit \
 	-framework AppKit -framework Security
 
-fskit_activator_test_SOURCES = tests/fskit/test_activator.m
+fskit_activator_test_SOURCES = tests/fskit/test_activator.m $(fskit_client)
+fskit_activator_test_CFLAGS = $(ZFSFSKitActivator_CFLAGS)
 fskit_activator_test_CPPFLAGS = $(ZFSFSKitActivator_CPPFLAGS)
 fskit_activator_test_OBJCFLAGS = $(ZFSFSKitActivator_OBJCFLAGS)
 fskit_activator_test_LDFLAGS = $(ZFSFSKitActivator_LDFLAGS)
@@ -44,6 +46,9 @@ fskit_activator_test_LDFLAGS = $(ZFSFSKitActivator_LDFLAGS)
 # units must agree even if the group changes in an incremental build.
 .PHONY: fskit-refresh-group
 %D%/ZFSFSKitActivator-ZFSFSKitActivator.$(OBJEXT) \
+%D%/ZFSFSKitActivator-fskit_rpc.$(OBJEXT) \
+%D%/fskit_activator_test-fskit_rpc.$(OBJEXT) \
+tests/fskit/fskit_activator_test-test_activator.$(OBJEXT) \
 %D%/ZFSFSKit-fskit_rpc.$(OBJEXT) \
 %D%/zfs_fskit_files-fskit_rpc.$(OBJEXT) \
 %D%/zfs_fskit_pool-fskit_rpc.$(OBJEXT): fskit-refresh-group
@@ -72,6 +77,20 @@ fskit_pool_test_SOURCES = $(fskit_pool) tests/fskit/test_pool.c
 fskit_pool_test_CPPFLAGS = $(fskit_flags)
 fskit_pool_test_LDADD = $(ZFSFSKit_LDADD)
 fskit_pool_test_LDFLAGS = $(zfs_fskit_pool_LDFLAGS)
+
+# Only this test binary links the native macOS device stubs. Compile the
+# interposers with the SDK's own stat/open declarations, outside libspl.
+disk_pool_stubs = tests/fskit/disk_pool_stubs.c tests/fskit/disk_pool_stubs.h
+dist_noinst_DATA += $(disk_pool_stubs)
+CLEANFILES += fskit-disk-pool-stubs.dylib
+fskit-disk-pool-stubs.dylib: $(disk_pool_stubs)
+	$(AM_V_CC)$(CC) -std=gnu11 -Wall -Wextra -dynamiclib \
+	    -Wl,-install_name,@rpath/$@ -o $@ $(srcdir)/tests/fskit/disk_pool_stubs.c
+
+fskit_disk_pool_test_SOURCES = $(fskit_pool) tests/fskit/test_disk_pool.c
+fskit_disk_pool_test_CPPFLAGS = $(fskit_flags)
+fskit_disk_pool_test_LDADD = $(ZFSFSKit_LDADD) fskit-disk-pool-stubs.dylib
+fskit_disk_pool_test_LDFLAGS = $(zfs_fskit_pool_LDFLAGS) -Wl,-rpath,@loader_path
 
 fskit_mutations_test_SOURCES = $(fskit_pool) tests/fskit/test_mutations.c
 fskit_mutations_test_CPPFLAGS = $(fskit_flags)

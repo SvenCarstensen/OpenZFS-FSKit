@@ -18,10 +18,10 @@ The second command creates fresh data under `.local-build/` on each run.
 | [Volume integration](test_volume.m) | Passed | Objective-C probe, load, activate, create, write, read, remove and unload against the running pool service |
 | [Fixed-size images](test_sized.py) | Passed | Allocation and rollback, unchanged digests across read-only import, service drain, replacement and recovery |
 | [File CLI](test_sized.py) | Passed | Multi-chunk transfer across restart, digest check, collision and invalid-path handling, read-only download |
-| [Activator](test_activator.m) | Passed | Selection, helper arguments and mocked mount lifecycle including busy unmount |
+| [Activator](test_activator.m) | Passed | Image selection, external service access, read-only negotiation and simulated mount lifecycle including busy unmount |
 | [SSD selection](test_ssds.py) | Passed | Synthetic APFS inventory, volume identity, physical separation, file permissions and explicit private socket |
 | [Local wrapper](test_local.py) | Passed | Private configuration, client and service arguments, directory permissions and simulated socket handling |
-| [Packaging](test_package.sh) | Passed | Simulated profiles, ad-hoc code signatures, relocated application and helper I/O |
+| [Packaging](test_package.sh) | Passed | Simulated profiles, ad-hoc code signatures, detection of a changed device opener, relocated application and helper I/O |
 
 A separate restart check ended the foreground service abruptly after the
 client had synchronized and exited. A new process on a fresh socket imported
@@ -32,7 +32,14 @@ during a resilver or durability of unsynchronized writes.
 ## Direct device tests
 
 The [disk selector](test_disks.py) uses simulated inventories in the
-standard suite. The optional target below attaches four temporary GPT disk
+standard suite. The [disk pool test](test_disk_pool.c) links a test-only
+macOS library to simulate four 4 KiB devices backed by new private files.
+It checks descriptor identity, alignment, refusal to overwrite existing
+data, and reimport after the simulated devices are reordered and renumbered.
+It counts write attempts during read-only sessions. The app, service and
+device opener have no dependency on that test library.
+
+The optional target below attaches four temporary GPT disk
 images, uses the macOS raw character devices and requires no administrator
 privileges. Run it from an in-tree build. Its images are disposable.
 

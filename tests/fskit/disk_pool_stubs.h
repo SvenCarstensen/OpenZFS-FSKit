@@ -1,0 +1,17 @@
+/* SPDX-License-Identifier: CDDL-1.0 */
+#ifndef FSKIT_DISK_POOL_STUBS_H
+#define	FSKIT_DISK_POOL_STUBS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define	FSKIT_TEST_DISKS		4
+#define	FSKIT_TEST_SECTOR_BYTES	4096
+
+/* Register freshly created regular files before initializing libzpool. */
+int fskit_test_disk_register(size_t slot, int fd);
+const char *fskit_test_disk_path(size_t slot);
+void fskit_test_disk_renumber(void);
+uint64_t fskit_test_disk_write_requests(void);
+
+#endif

@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "fskit_client.h"
 
 #ifndef FSKIT_APP_GROUP
 #define FSKIT_APP_GROUP "group.org.openzfsonosx.fskit"
@@ -146,7 +147,7 @@ helper_arguments(NSString *pool, NSArray<NSString *> *paths, BOOL readOnly)
 }
 
 static NSString *
-configuration_error(void)
+configuration_error(NSURL **endpoint)
 {
 	SecTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
 	if (task == NULL)
@@ -172,8 +173,44 @@ configuration_error(void)
 	const char *path = socket.fileSystemRepresentation;
 	if (path == NULL || strlen(path) >= sizeof (((struct sockaddr_un *)0)->sun_path))
 		return (@"The App Group socket path is too long for macOS.");
-	if (![[NSFileManager defaultManager] isExecutableFileAtPath:helper_url(NSBundle.mainBundle).path])
-		return (@"The pool helper is missing. Use the complete OpenZFS FSKit app bundle.");
+	*endpoint = socket;
+	return (nil);
+}
+
+static int
+verify_service_socket(NSURL *endpoint)
+{
+	struct stat info;
+	NSURL *directory = endpoint.URLByDeletingLastPathComponent;
+	if (lstat(directory.fileSystemRepresentation, &info) != 0)
+		return (errno);
+	if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
+		return (EACCES);
+	if (lstat(endpoint.fileSystemRepresentation, &info) != 0)
+		return (errno);
+	if (!S_ISSOCK(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
+		return (EACCES);
+	return (0);
+}
+
+static NSString *
+external_service_error(NSURL *endpoint, NSString *pool, BOOL *readOnly)
+{
+	int error = verify_service_socket(endpoint);
+	if (error != 0) {
+		return ([NSString stringWithFormat:@"The private App Group socket is unavailable. "
+		    "Start the pool service with its default socket. %@.", @(strerror(error))]);
+	}
+	uint64_t guid;
+	bool serviceReadOnly;
+	error = zfs_fskit_remote_probe_access(pool.UTF8String, &guid, &serviceReadOnly);
+	if (error == ENOENT)
+		return ([NSString stringWithFormat:@"Could not find %@ in the running pool service.", pool]);
+	if (error != 0) {
+		return ([NSString stringWithFormat:@"Could not verify the running pool service. %@.",
+		    @(strerror(error))]);
+	}
+	*readOnly = *readOnly || serviceReadOnly;
 	return (nil);
 }
 
@@ -391,12 +428,20 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	HostUnmounting, HostStopping
 };
 
+typedef NS_ENUM(NSInteger, PoolSource) {
+	PoolSourceImages, PoolSourceService
+};
+
 @interface ZFSHost : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate>
 @end
 
 @implementation ZFSHost {
 	NSWindow *_window;
 	NSTextField *_poolField;
+	NSPopUpButton *_source;
+	NSStackView *_sourceDetails;
+	NSStackView *_imageSection;
+	NSTextField *_serviceHelp;
 	NSTextField *_imageCountLabel;
 	NSStackView *_imagePaths;
 	NSTextField *_statusLabel;
@@ -423,18 +468,22 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	BOOL _outputEnded;
 	BOOL _quitRequested;
 	BOOL _supported;
+	PoolSource _poolSource;
+	BOOL _externalSession;
 	NSUInteger _requestNumber;
 }
 
 - (void)updateControls
 {
 	BOOL idle = _state == HostIdle;
-	_choose.enabled = idle && _supported && _images.count < imageCount;
-	_clearImages.enabled = idle && _supported && _images.count > 0;
+	BOOL chooseImages = idle && _supported && _poolSource == PoolSourceImages;
+	_source.enabled = idle && _supported;
+	_choose.enabled = chooseImages && _images.count < imageCount;
+	_clearImages.enabled = chooseImages && _images.count > 0;
 	_poolField.enabled = idle && _supported;
 	_readOnly.enabled = idle && _supported;
-	_mount.enabled = idle && _supported && _images.count == imageCount &&
-	    valid_pool(_poolField.stringValue);
+	_mount.enabled = idle && _supported && valid_pool(_poolField.stringValue) &&
+	    (_poolSource == PoolSourceService || _images.count == imageCount);
 	_reveal.enabled = _state == HostMounted && _hasMountID && _mountURL != nil;
 	_unmount.enabled = _reveal.enabled;
 	BOOL busy = !idle && _state != HostMounted;
@@ -442,6 +491,34 @@ typedef NS_ENUM(NSUInteger, HostState) {
 		[_progress startAnimation:nil];
 	else
 		[_progress stopAnimation:nil];
+}
+
+- (void)updateSourceDetails
+{
+	NSView *details = _poolSource == PoolSourceService ? _serviceHelp : _imageSection;
+	NSView *current = _sourceDetails.arrangedSubviews.firstObject;
+	if (details == current)
+		return;
+	if (current != nil) {
+		[_sourceDetails removeArrangedSubview:current];
+		[current removeFromSuperview];
+	}
+	[_sourceDetails addArrangedSubview:details];
+	[details.widthAnchor constraintEqualToAnchor:_sourceDetails.widthAnchor].active = YES;
+}
+
+- (void)sourceChanged:(id)sender
+{
+	(void)sender;
+	if (_state != HostIdle || !_supported)
+		return;
+	PoolSource source = _source.indexOfSelectedItem;
+	if (source == _poolSource)
+		return;
+	_poolSource = source;
+	_readOnly.state = NSControlStateValueOn;
+	[self updateSourceDetails];
+	[self setState:HostIdle status:@""];
 }
 
 - (void)updateImageSelection
@@ -482,7 +559,7 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	    keyEquivalent:@"q"];
 	NSApp.mainMenu = main;
 
-	_window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 680, 390)
+	_window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 680, 420)
 	    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
 	    NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
 	_window.title = @"OpenZFS FSKit";
@@ -493,6 +570,14 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	_poolField = [NSTextField textFieldWithString:@""];
 	_poolField.placeholderString = @"Name of the existing pool";
 	_poolField.delegate = self;
+	_source = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+	[_source addItemsWithTitles:@[@"Image files", @"Running pool service"]];
+	_source.target = self;
+	_source.action = @selector(sourceChanged:);
+	_serviceHelp = [NSTextField wrappingLabelWithString:@"Start the pool separately with "
+	    "zfs-fskit-disks and its default App Group socket. Stop it from the terminal when you are done. "
+	    "A read-only service always mounts read-only."];
+	_serviceHelp.maximumNumberOfLines = 4;
 	_choose = [NSButton buttonWithTitle:@"Add Image Files…" target:self action:@selector(chooseImages:)];
 	_clearImages = [NSButton buttonWithTitle:@"Clear Selection" target:self action:@selector(clearImages:)];
 	_imageCountLabel = [NSTextField labelWithString:@""];
@@ -519,13 +604,25 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	selection.orientation = NSUserInterfaceLayoutOrientationHorizontal;
 	selection.alignment = NSLayoutAttributeCenterY;
 	selection.spacing = 10;
+	_imageSection = [NSStackView stackViewWithViews:@[selection, _imagePaths]];
+	_imageSection.orientation = NSUserInterfaceLayoutOrientationVertical;
+	_imageSection.alignment = NSLayoutAttributeLeading;
+	_imageSection.spacing = 12;
+	[_imagePaths.widthAnchor constraintEqualToAnchor:_imageSection.widthAnchor].active = YES;
+	_sourceDetails = [NSStackView stackViewWithViews:@[]];
+	_sourceDetails.orientation = NSUserInterfaceLayoutOrientationVertical;
+	_sourceDetails.alignment = NSLayoutAttributeLeading;
+	NSStackView *sourceRow = [NSStackView stackViewWithViews:@[[NSTextField labelWithString:@"Pool source"], _source]];
+	sourceRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+	sourceRow.alignment = NSLayoutAttributeCenterY;
+	sourceRow.spacing = 10;
 	NSStackView *buttons = [NSStackView stackViewWithViews:@[_mount, _reveal, _unmount, _progress]];
 	buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
 	buttons.alignment = NSLayoutAttributeCenterY;
 	buttons.spacing = 10;
 	NSStackView *stack = [NSStackView stackViewWithViews:@[
-	    [NSTextField labelWithString:@"Pool name"], _poolField, selection,
-	    _imagePaths, _readOnly, buttons, _statusLabel]];
+	    sourceRow, [NSTextField labelWithString:@"Pool name"], _poolField,
+	    _sourceDetails, _readOnly, buttons, _statusLabel]];
 	stack.orientation = NSUserInterfaceLayoutOrientationVertical;
 	stack.alignment = NSLayoutAttributeLeading;
 	stack.spacing = 12;
@@ -537,13 +634,14 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	    [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-24],
 	    [stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:24],
 	    [_poolField.widthAnchor constraintEqualToConstant:310],
-	    [_imagePaths.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+	    [_sourceDetails.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
 	    [_statusLabel.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
 	    [_progress.widthAnchor constraintEqualToConstant:16]]];
 
 	_supported = mount_available() && geteuid() != 0 && getuid() == geteuid();
 	NSString *status = _supported ? @"Add the pool’s four images from their folders or volumes." :
-	    @"Mounting image pools requires macOS 27 or later and a standard user session.";
+	    @"Mounting pools requires macOS 27 or later and a standard user session.";
+	[self updateSourceDetails];
 	[self updateImageSelection];
 	[self setState:HostIdle status:status];
 	[_window makeKeyAndOrderFront:nil];
@@ -559,7 +657,7 @@ typedef NS_ENUM(NSUInteger, HostState) {
 - (void)chooseImages:(id)sender
 {
 	(void)sender;
-	if (_state != HostIdle || !_supported || _images.count >= imageCount)
+	if (_state != HostIdle || !_supported || _poolSource != PoolSourceImages || _images.count >= imageCount)
 		return;
 	NSUInteger remaining = imageCount - _images.count;
 	NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -579,7 +677,7 @@ typedef NS_ENUM(NSUInteger, HostState) {
 
 - (void)addImages:(NSArray<NSURL *> *)batch
 {
-	if (_state != HostIdle || !_supported)
+	if (_state != HostIdle || !_supported || _poolSource != PoolSourceImages)
 		return;
 	NSArray<NSURL *> *selected = _images ?: @[];
 	NSUInteger request = ++_requestNumber;
@@ -610,7 +708,7 @@ typedef NS_ENUM(NSUInteger, HostState) {
 - (void)clearImages:(id)sender
 {
 	(void)sender;
-	if (_state != HostIdle || !_supported)
+	if (_state != HostIdle || !_supported || _poolSource != PoolSourceImages)
 		return;
 	_images = nil;
 	[self updateImageSelection];
@@ -622,37 +720,54 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	(void)sender;
 	if (_state != HostIdle || !_supported)
 		return;
+	BOOL external = _poolSource == PoolSourceService;
 	NSString *pool = _poolField.stringValue;
 	NSURL *resource = resource_url(pool);
-	if (resource == nil || _images.count != imageCount) {
-		_statusLabel.stringValue = @"Enter a valid pool name and select its four image files.";
+	if (resource == nil || (!external && _images.count != imageCount)) {
+		_statusLabel.stringValue = external ? @"Enter the name of the running pool." :
+		    @"Enter a valid pool name and select its four image files.";
 		return;
 	}
 	if (_readOnly.state != NSControlStateValueOn) {
 		NSAlert *alert = [[NSAlert alloc] init];
 		alert.messageText = @"Mount with write access?";
-		alert.informativeText = @"ZFS and applications using the volume can change the four image files.";
-		[alert addButtonWithTitle:@"Mount with Write Access"];
+		alert.informativeText = external ? @"Applications can change the pool if the running service "
+		    "allows writes. A read-only service will mount read-only." :
+		    @"ZFS and applications using the volume can change the four image files.";
+		[alert addButtonWithTitle:external ? @"Request Write Access" : @"Mount with Write Access"];
 		[alert addButtonWithTitle:@"Cancel"];
 		[alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse answer) {
 			if (answer == NSAlertFirstButtonReturn)
-				[self prepareMount:resource pool:pool readOnly:NO];
+				[self prepareMount:resource pool:pool readOnly:NO external:external];
 		}];
 		return;
 	}
-	[self prepareMount:resource pool:pool readOnly:YES];
+	[self prepareMount:resource pool:pool readOnly:YES external:external];
 }
 
-- (void)prepareMount:(NSURL *)resource pool:(NSString *)pool readOnly:(BOOL)readOnly
+- (void)prepareMount:(NSURL *)resource pool:(NSString *)pool readOnly:(BOOL)readOnly external:(BOOL)external
 {
 	if (_state != HostIdle)
 		return;
-	[self setState:HostChecking status:@"Checking app signing and the selected files…"];
+	[self setState:HostChecking status:external ? @"Checking app signing and the running pool service…" :
+	    @"Checking app signing and the selected files…"];
 	NSUInteger request = ++_requestNumber;
 	NSArray<NSURL *> *images = _images;
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		NSArray<NSString *> *paths = nil;
-		NSString *problem = validate_images(images, readOnly, &paths) ?: configuration_error();
+		NSURL *endpoint = nil;
+		NSString *problem = configuration_error(&endpoint);
+		BOOL mountReadOnly = readOnly;
+		if (problem == nil) {
+			if (external) {
+				problem = external_service_error(endpoint, pool, &mountReadOnly);
+			} else {
+				problem = validate_images(images, readOnly, &paths);
+				if (problem == nil && ![[NSFileManager defaultManager]
+				    isExecutableFileAtPath:helper_url(NSBundle.mainBundle).path])
+					problem = @"The pool helper is missing. Use the complete OpenZFS FSKit app bundle.";
+			}
+		}
 		dispatch_async(dispatch_get_main_queue(), ^{
 			if (self->_state != HostChecking || request != self->_requestNumber)
 				return;
@@ -660,18 +775,20 @@ typedef NS_ENUM(NSUInteger, HostState) {
 				[self setState:HostIdle status:problem];
 				return;
 			}
-			[self checkExtensionFor:resource pool:pool paths:paths readOnly:readOnly];
+			[self checkExtensionFor:resource pool:pool paths:paths readOnly:mountReadOnly external:external];
 		});
 	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
 	    dispatch_get_main_queue(), ^{
 		if (self->_state == HostChecking && request == self->_requestNumber)
-			[self setState:HostIdle status:@"Timed out checking the images or FSKit extension."];
+			[self setState:HostIdle status:external ?
+			    @"Timed out checking the pool service or FSKit extension." :
+			    @"Timed out checking the images or FSKit extension."];
 	});
 }
 
 - (void)checkExtensionFor:(NSURL *)resource pool:(NSString *)pool
-                    paths:(NSArray<NSString *> *)paths readOnly:(BOOL)readOnly
+                    paths:(NSArray<NSString *> *)paths readOnly:(BOOL)readOnly external:(BOOL)external
 {
 	FSClient *client = FSClient.sharedInstance;
 	if (client == nil) {
@@ -692,7 +809,13 @@ typedef NS_ENUM(NSUInteger, HostState) {
 			NSString *identifier = module_id(NSBundle.mainBundle);
 			for (FSModuleIdentity *module in modules) {
 				if (module.isEnabled && [module.bundleIdentifier isEqualToString:identifier]) {
-					[self startHelperFor:resource pool:pool paths:paths readOnly:readOnly];
+					self->_externalSession = external;
+					if (external) {
+						self->_pool = pool;
+						[self submitMount:resource readOnly:readOnly];
+					} else {
+						[self startHelperFor:resource pool:pool paths:paths readOnly:readOnly];
+					}
 					return;
 				}
 			}
@@ -765,7 +888,13 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	_lastLine = last;
 	if (_state != HostStarting || !ready || !_task.running)
 		return;
-	[self setState:HostMounting status:@"Mounting through FSKit…"];
+	[self submitMount:resource readOnly:readOnly];
+}
+
+- (void)submitMount:(NSURL *)resource readOnly:(BOOL)readOnly
+{
+	[self setState:HostMounting status:readOnly ? @"Mounting read-only through FSKit…" :
+	    @"Mounting through FSKit…"];
 	NSUInteger request = _requestNumber;
 	request_mount(FSClient.sharedInstance, resource, readOnly, ^(NSURL *path, NSError *error) {
 		dispatch_async(dispatch_get_main_queue(), ^{
@@ -775,8 +904,7 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC),
 	    dispatch_get_main_queue(), ^{
 		if (self->_state == HostMounting && request == self->_requestNumber)
-			self->_statusLabel.stringValue = @"Waiting for FSKit to report the result. "
-			    "The pool helper is still available while the mount is pending.";
+			self->_statusLabel.stringValue = @"Waiting for FSKit to report the mount result.";
 	});
 }
 
@@ -785,7 +913,7 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	if (_state != HostMounting)
 		return;
 	if (error != nil && path == nil) {
-		[self stopHelperWithStatus:[NSString stringWithFormat:
+		[self endMountWithStatus:[NSString stringWithFormat:
 		    @"FSKit could not mount the pool. %@", error.localizedDescription]];
 		return;
 	}
@@ -800,12 +928,12 @@ typedef NS_ENUM(NSUInteger, HostState) {
 		    dispatch_get_main_queue(), ^{
 			if (self->_state == HostMounted && !self->_hasMountID && request == self->_requestNumber)
 				self->_statusLabel.stringValue = @"The FSKit mount point could not be verified. "
-				    "The pool helper is still available for the volume.";
+				    "Check whether the volume appears in Finder.";
 		});
 	}
 	if (_mountURL == nil && _state == HostMounted)
 		_statusLabel.stringValue = @"FSKit did not return a usable mount point. "
-		    "The pool helper is still available for the volume.";
+		    "Check whether the volume appears in Finder.";
 }
 
 - (void)refreshMount:(NSTimer *)timer
@@ -816,7 +944,7 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	struct statfs entry;
 	int error = find_mount(_mountURL, _pool, _hasMountID ? &_mountID : NULL, &entry);
 	if (error == ENOENT && _hasMountID) {
-		[self stopHelperWithStatus:@"Volume unmounted."];
+		[self endMountWithStatus:@"Volume unmounted."];
 		return;
 	}
 	if (error != 0)
@@ -829,7 +957,8 @@ typedef NS_ENUM(NSUInteger, HostState) {
 		_mountID = entry.f_fsid;
 		_hasMountID = YES;
 		_mountURL = url;
-		_statusLabel.stringValue = [NSString stringWithFormat:@"Mounted at %@", url.path];
+		_statusLabel.stringValue = [NSString stringWithFormat:@"Mounted %@at %@",
+		    (entry.f_flags & MNT_RDONLY) ? @"read-only " : @"", url.path];
 		[self updateControls];
 	}
 }
@@ -873,7 +1002,7 @@ typedef NS_ENUM(NSUInteger, HostState) {
 		}
 		dispatch_async(dispatch_get_main_queue(), ^{
 			if (error == 0 || error == ENOENT) {
-				[self stopHelperWithStatus:@"Volume unmounted."];
+				[self endMountWithStatus:@"Volume unmounted."];
 			} else {
 				NSString *hint = error == EBUSY ? @" Close files on the volume and try again." : @"";
 				[self setState:HostMounted status:[NSString stringWithFormat:
@@ -884,12 +1013,24 @@ typedef NS_ENUM(NSUInteger, HostState) {
 	});
 }
 
-- (void)stopHelperWithStatus:(NSString *)status
+- (void)endMountWithStatus:(NSString *)status
 {
 	[_mountWatch invalidate];
 	_mountWatch = nil;
 	_hasMountID = NO;
 	_mountURL = nil;
+	_pool = nil;
+	if (_externalSession) {
+		_externalSession = NO;
+		[self setState:HostIdle status:status];
+		[self completeQuit:YES];
+		return;
+	}
+	[self stopHelperWithStatus:status];
+}
+
+- (void)stopHelperWithStatus:(NSString *)status
+{
 	_stopMessage = status;
 	[self setState:HostStopping status:@"Waiting for the pool helper to export the pool…"];
 	if (_task.running)
@@ -968,8 +1109,8 @@ typedef NS_ENUM(NSUInteger, HostState) {
 		return (NSTerminateCancel);
 	case HostMounted:
 		if (!_hasMountID) {
-			_statusLabel.stringValue = @"The mount point could not be verified. The pool helper "
-			    "is still available for the volume.";
+			_statusLabel.stringValue = @"The mount point could not be verified. "
+			    "Check whether the volume appears in Finder.";
 			return (NSTerminateCancel);
 		}
 		_quitRequested = YES;

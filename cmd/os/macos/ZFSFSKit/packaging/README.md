@@ -10,6 +10,8 @@ directory for each build.
 - `Contents/MacOS/ZFSFSKitActivator` is the host executable.
 - `Contents/Extensions/ZFSFSKit.appex` is the ExtensionKit filesystem module.
 - `Contents/Helpers/zfs-fskit-pool.app` wraps the pool service and its profile.
+  Its `Contents/MacOS` directory holds both `zfs-fskit-pool` and the
+  `zfs-fskit-disks` device opener.
 - `Contents/Frameworks` holds the shared Homebrew dylibs. Each loader uses
   paths relative to its own location.
 
@@ -30,8 +32,10 @@ Ad-hoc signatures cover the bundle shape and bundled code. In this mode
 the filesystem extension carries only the App Sandbox entitlement.
 The test verifies signatures and moves a copy of the app to a path with
 spaces. It then starts the bundled service on an isolated socket and
-verifies reads and writes to a four-image fixture. macOS authorizes the
-App Group and FSKit capabilities separately during signed deployment.
+verifies reads and writes to a four-image fixture. It checks the device
+opener's signature and verifies that replacing it breaks the enclosing
+signatures. macOS authorizes the App Group and FSKit capabilities
+separately during signed deployment.
 
 ## Apple Development or Developer ID signing
 
@@ -70,9 +74,10 @@ make fskit-lab FSKIT_APP_GROUP="$FSKIT_SIGNING_GROUP"
 Preflight checks the local profile payloads before any build or signing.
 The signed bundle embeds the profiles and claims the matching Team ID,
 explicit App ID and App Group. The extension runs in App Sandbox. The
-pool service runs as the current user with access to the selected image
-files. Keep the App Group name short enough for the platform's Unix socket
-path limit under `~/Library/Group Containers`.
+pool service runs as the current user with access to selected image
+files or inherited device descriptors. Keep the App Group name short
+enough for the platform's Unix socket path limit under
+`~/Library/Group Containers`.
 
 The package step checks the generated entitlements, Apple signing
 certificate type, Team ID and code integrity. macOS checks the profiles
@@ -88,3 +93,28 @@ After launching the signed app, enable its filesystem extension in
 The operating system must authorize the signed extension and accept its
 mount before Finder can open the volume.
 [Apple FSKit example](https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system)
+
+## Direct-device pool service
+
+For a signed Finder-connected session, use the device opener in the
+verified app bundle. Keep the two executables together in the bundle.
+
+```text
+ZFSFSKit.app/Contents/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-disks
+```
+
+Validate the four GPT partition UUIDs using the device guide.
+[Direct-device guide](../../../../../tests/fskit/DISKS.md)
+
+Start the bundled opener from Terminal for the existing pool with
+`serve-ro POOL UUID1 UUID2 UUID3 UUID4`, or use `serve` for a writable
+session. The opener can receive the explicit elevation described in the
+device guide. It drops elevated privileges before executing its sibling
+pool service. Use an app bundle from a trusted location for any elevated
+invocation.
+
+Leave `--socket` unset for a Finder-connected session so the signed service
+uses the App Group socket. The opener has its own signature, links only
+macOS system libraries, and carries no entitlements. Its nested signature
+is sealed by the service bundle, which holds the App Group profile.
+[Apple guidance on nested code](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)

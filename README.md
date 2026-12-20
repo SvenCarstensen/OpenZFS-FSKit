@@ -154,11 +154,20 @@ and exports the pool.
 
 ## Finder visibility
 
-The signed macOS host lets you add four images, start the helper, request
-a read-only or writable FSKit mount, reveal it in Finder and unmount it.
-The graphical image selector handles file pools. The block service is
-managed from the CLI, using its URL resource for a signed FSKit client.
-A mounted pool and its four underlying APFS volumes are distinct mounts.
+The macOS host offers two ways to mount an existing pool. Both require
+a [signed installation](cmd/os/macos/ZFSFSKit/packaging/README.md).
+
+- **Running pool service** connects to a service you started separately.
+  For direct disks, run the bundled device opener with the default App Group
+  socket. Enter the pool name in the app. A successful FSKit mount presents
+  one volume in Finder while the underlying GPT partitions stay unmounted.
+  The app defaults to read-only and respects the service's read-only mode.
+  Unmounting the volume leaves that service running. Stop it separately
+  and wait for export before disconnecting any device.
+- **Image files** starts the bundled helper with the four selected images.
+  The app stops its own helper after unmounting the pool.
+
+A mounted file pool and its four underlying APFS volumes are distinct mounts.
 To show only the pool in Finder, first verify the signed host works, unmount
 the pool and wait for export. The underlying volumes can then be individually
 remounted using `diskutil mount nobrowse` with each APFS volume UUID.
@@ -198,7 +207,7 @@ mount rules or the visibility of any drive.
 ## Signing and remaining work
 
 The [packager](cmd/os/macos/ZFSFSKit/packaging/README.md) bundles the
-host, FSKit module, service and their Homebrew dylibs. Ad-hoc signing
+host, FSKit module, service, device opener and required Homebrew dylibs. Ad-hoc signing
 supports local integrity checks and testing the packaged helper.
 A system mount requires Apple-issued profiles for the three targets,
 a common App Group and the host mount and extension module entitlements.

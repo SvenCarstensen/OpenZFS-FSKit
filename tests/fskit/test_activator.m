@@ -7,11 +7,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
+#include "fskit_client.h"
 
 static struct statfs fixture_mount;
 static int unmount_error;
 static unsigned unmount_requests;
+static int external_probe_error;
+static unsigned external_probes;
+static bool external_read_only;
 
 static int
 mock_getmntinfo(struct statfs **entries, int flags)
@@ -41,11 +48,23 @@ mock_unmount(const char *path, int flags)
 	return (unmount_error == 0 ? 0 : -1);
 }
 
+static int
+mock_probe_access(const char *pool, uint64_t *guid, bool *readOnly)
+{
+	assert(strcmp(pool, "Pool") == 0);
+	external_probes++;
+	*guid = 123;
+	*readOnly = external_read_only;
+	return (external_probe_error);
+}
+
 #define ZFS_FSKIT_ACTIVATOR_TESTING
 #define getmntinfo_r_np(entries, flags) mock_getmntinfo(entries, flags)
 #define statfs(path, entry) mock_statfs(path, entry)
 #define unmount(path, flags) mock_unmount(path, flags)
+#define zfs_fskit_remote_probe_access(pool, guid, ro) mock_probe_access(pool, guid, ro)
 #include "ZFSFSKitActivator.m"
+#undef zfs_fskit_remote_probe_access
 #undef unmount
 #undef statfs
 #undef getmntinfo_r_np
@@ -226,6 +245,61 @@ wait_until(BOOL (^condition)(void))
 }
 
 static void
+check_external_service(const char *parent)
+{
+	NSString *base = [NSString stringWithUTF8String:parent];
+	NSString *template = [base stringByAppendingPathComponent:@"u.XXXXXX"];
+	char *directory = strdup(template.fileSystemRepresentation);
+	assert(directory != NULL && mkdtemp(directory) == directory);
+	NSURL *root = [NSURL fileURLWithFileSystemRepresentation:directory isDirectory:YES relativeToURL:nil];
+	NSURL *endpoint = [root URLByAppendingPathComponent:@"s"];
+	const char *path = endpoint.fileSystemRepresentation;
+	BOOL readOnly = NO;
+	assert(external_service_error(endpoint, @"Pool", &readOnly) != nil && external_probes == 0);
+	assert(symlink("missing", path) == 0);
+	assert(verify_service_socket(endpoint) == EACCES);
+	assert(unlink(path) == 0);
+
+	/* Bind a relative name so long build paths cannot exceed sun_path. */
+	struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_len = sizeof (address), .sun_path = "s"};
+	int cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	int socketDirectory = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	assert(cwd >= 0 && socketDirectory >= 0);
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(fd >= 0);
+	assert(fchdir(socketDirectory) == 0);
+	mode_t previous = umask(077);
+	assert(bind(fd, (struct sockaddr *)&address, sizeof (address)) == 0);
+	(void)umask(previous);
+	assert(fchdir(cwd) == 0);
+	assert(close(socketDirectory) == 0 && close(cwd) == 0);
+	assert(verify_service_socket(endpoint) == 0);
+	assert(chmod(directory, 0755) == 0);
+	assert(verify_service_socket(endpoint) == EACCES);
+	assert(chmod(directory, 0700) == 0);
+	assert(chmod(path, 0777) == 0);
+	assert(verify_service_socket(endpoint) == EACCES);
+	assert(chmod(path, 0700) == 0);
+
+	external_probe_error = ENOENT;
+	assert(external_service_error(endpoint, @"Pool", &readOnly) != nil && external_probes == 1);
+	external_probe_error = EPROTO;
+	assert(external_service_error(endpoint, @"Pool", &readOnly) != nil && external_probes == 2);
+	external_probe_error = 0;
+	assert(external_service_error(endpoint, @"Pool", &readOnly) == nil && !readOnly);
+	readOnly = YES;
+	assert(external_service_error(endpoint, @"Pool", &readOnly) == nil && readOnly);
+	readOnly = NO;
+	external_read_only = true;
+	assert(external_service_error(endpoint, @"Pool", &readOnly) == nil && readOnly);
+
+	assert(close(fd) == 0);
+	assert(unlink(path) == 0);
+	assert(rmdir(directory) == 0);
+	free(directory);
+}
+
+static void
 check_mount_lifecycle(void)
 {
 	strlcpy(fixture_mount.f_mntonname, "/Volumes/Synthetic Pool", sizeof (fixture_mount.f_mntonname));
@@ -264,6 +338,33 @@ check_mount_lifecycle(void)
 	[host setState:HostMounting status:@""];
 	[host mountCompleted:nil error:[NSError errorWithDomain:NSPOSIXErrorDomain code:EPERM userInfo:nil]];
 	assert(host.stopRequests == 2);
+
+	/* Confirmed mounts, rejected mounts and external unmounts only change
+	 * host state when the service belongs to somebody else. */
+	[host setValue:@"Pool" forKey:@"pool"];
+	[host setValue:@YES forKey:@"externalSession"];
+	[host setState:HostMounting status:@""];
+	[host mountCompleted:[NSURL fileURLWithPath:@"/Volumes/Synthetic Pool"] error:nil];
+	assert([[host valueForKey:@"hasMountID"] boolValue]);
+	assert([host applicationShouldTerminate:(id)host] == NSTerminateLater);
+	wait_until(^BOOL { return ([[host valueForKey:@"state"] unsignedIntegerValue] == HostIdle); });
+	assert(unmount_requests == 3 && host.stopRequests == 2);
+	assert(![[host valueForKey:@"externalSession"] boolValue]);
+
+	[host setValue:@"Pool" forKey:@"pool"];
+	[host setValue:@YES forKey:@"externalSession"];
+	[host setState:HostMounting status:@""];
+	[host mountCompleted:[NSURL fileURLWithPath:@"/Volumes/Synthetic Pool"] error:nil];
+	fixture_mount.f_fsid.val[0]++;
+	[host refreshMount:nil];
+	assert([[host valueForKey:@"state"] unsignedIntegerValue] == HostIdle);
+	assert(unmount_requests == 3 && host.stopRequests == 2);
+
+	[host setValue:@YES forKey:@"externalSession"];
+	[host setState:HostMounting status:@""];
+	[host mountCompleted:nil error:[NSError errorWithDomain:NSPOSIXErrorDomain code:EBUSY userInfo:nil]];
+	assert(host.stopRequests == 2);
+	assert(![[host valueForKey:@"externalSession"] boolValue]);
 }
 
 int
@@ -276,6 +377,7 @@ main(int argc, char **argv)
 		check_urls();
 		check_images(argv[1]);
 		check_helper();
+		check_external_service(argv[1]);
 		check_mount_lifecycle();
 		puts("FSKit activator validation and mocked mount lifecycle passed");
 		return (0);

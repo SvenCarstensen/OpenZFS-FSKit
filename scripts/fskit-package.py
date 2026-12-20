@@ -32,6 +32,7 @@ EXECUTABLES = {
     "extension": APP_NAME,
     "service": "zfs-fskit-pool",
 }
+BROKER_PATH = Path("Contents/MacOS/zfs-fskit-disks")
 
 
 class PackageError(Exception):
@@ -165,12 +166,22 @@ def has_compiled_group(path, group):
     return True
 
 
-def macho_metadata(path, arch):
+def macho_metadata(path, arch, system_only=False):
     output = command("/usr/bin/otool", "-arch", arch, "-l", path).decode()
     fields = re.findall(r"^\s*cmd (LC_\w+)\n\s*cmdsize \d+\n\s*"
                         r"(?:name|path) (.+?) \(offset \d+\)", output, re.M)
     loads = {"LC_LOAD_DYLIB", "LC_LOAD_WEAK_DYLIB", "LC_REEXPORT_DYLIB",
              "LC_LOAD_UPWARD_DYLIB", "LC_LAZY_LOAD_DYLIB"}
+    dependencies = tuple(value for key, value in fields if key in loads)
+    rpaths = tuple(value for key, value in fields if key == "LC_RPATH")
+    if system_only:
+        dynamic_linker = tuple(value for key, value in fields if key == "LC_LOAD_DYLINKER")
+        # The broker can run before the privilege drop. Keep its dynamic
+        # linker and every load command independent of the app's dylibs.
+        if (dynamic_linker != ("/usr/lib/dyld",) or rpaths
+                or re.search(r"^\s*cmd LC_DYLD_ENVIRONMENT$", output, re.M)
+                or any(not system_library(load) for load in dependencies)):
+            raise PackageError(f"{path.name} must use only macOS system libraries and no rpaths")
     minimums = re.findall(r"^\s*minos (\d+(?:\.\d+)+)$", output, re.M)
     if not minimums:
         minimums = re.findall(r"^\s*cmd LC_VERSION_MIN_MACOSX\n"
@@ -179,15 +190,15 @@ def macho_metadata(path, arch):
     if len(minimums) != 1:
         raise PackageError(f"unable to determine minimum macOS for {path.name}")
     return (
-        tuple(value for key, value in fields if key in loads),
-        tuple(value for key, value in fields if key == "LC_RPATH"),
+        dependencies,
+        rpaths,
         tuple(value for key, value in fields if key == "LC_ID_DYLIB"),
         tuple(map(int, minimums[0].split("."))),
     )
 
 
 def system_library(name):
-    return name.startswith(("/System/Library/", "/usr/lib/"))
+    return name.startswith(("/System/Library/", "/usr/lib/")) and ".." not in Path(name).parts
 
 
 def resolve_library(name, source, rpaths, brew_root, is_library):
@@ -225,12 +236,13 @@ def copy_mach_code(executables, frameworks, brew_root):
     for source, target in sources:
         archs = mach_archs(source)
         library = target.parent == frameworks
+        broker = target.name == BROKER_PATH.name
         if (library and not expected_archs.issubset(archs)) or (
             not library and expected_archs != archs
         ):
             raise PackageError(f"{source.name} does not match the app's required architectures")
         # install_name_tool edits all slices. Refuse divergent load commands.
-        metadata = [macho_metadata(source, arch) for arch in sorted(archs)]
+        metadata = [macho_metadata(source, arch, system_only=broker) for arch in sorted(archs)]
         if len({item[:3] for item in metadata}) != 1:
             raise PackageError(f"{source.name} has inconsistent Mach-O slices")
         minimum = max(minimum, *(item[3] for item in metadata))
@@ -277,7 +289,7 @@ def copy_mach_code(executables, frameworks, brew_root):
                                    "allocated space, relink with -Wl,-headerpad_max_install_names")
         # Re-read each slice to catch ignored or partial load command rewrites.
         for arch in archs:
-            new_loads, new_rpaths, new_ids, _ = macho_metadata(target, arch)
+            new_loads, new_rpaths, new_ids, _ = macho_metadata(target, arch, system_only=broker)
             if (new_loads != tuple(relocated.get(load, load) for load in loads)
                     or new_rpaths != expected_rpaths
                     or new_ids != ((f"@rpath/{target.name}",) if library else ())):
@@ -317,6 +329,11 @@ def build_bundle(stage, options, profiles, ids):
                                "FSKIT_APP_GROUP set to the signing group")
         executables.append((source, bundles[role] / "Contents/MacOS" / name))
 
+    broker = build / BROKER_PATH.name
+    if not broker.is_file():
+        raise PackageError(f"missing executable {broker.name}; build fskit-lab first")
+    executables.append((broker, bundles["service"] / BROKER_PATH))
+
     frameworks = stage / "Contents/Frameworks"
     dylibs, minimum = copy_mach_code(executables, frameworks,
                                      find_brew_root(options.brew_prefix))
@@ -352,6 +369,12 @@ def sign_bundle(bundles, dylibs, channel, ids, options, work):
 
     for path in dylibs:
         command("/usr/bin/codesign", *sign_options, path)
+    broker = bundles["service"] / BROKER_PATH
+    broker_id = f"{ids['service']}.disks"
+    command("/usr/bin/codesign", *sign_options, "--identifier", broker_id, broker)
+    if command("/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", broker):
+        raise PackageError(f"{broker.name} signature contains unexpected entitlements")
+
     for role in ("service", "extension", "host"):
         signing_args = sign_options.copy()
         expected = entitlements(role, ids[role], options)
@@ -365,15 +388,20 @@ def sign_bundle(bundles, dylibs, channel, ids, options, work):
         if (plistlib.loads(payload) if payload else {}) != expected:
             raise PackageError(f"{role} signature does not contain the expected entitlements")
 
+    verify_args = ("--verify", "--strict", "--all-architectures")
+    requirement = None
+    if options.mode == "signed":
+        leaf_oid = {"development": "1.2.840.113635.100.6.1.12",
+                    "developer-id": "1.2.840.113635.100.6.1.13"}[channel]
+        requirement = (f'anchor apple generic and certificate leaf[subject.OU] = '
+                       f'"{options.team_id}" and certificate leaf[field.{leaf_oid}] exists')
+    team_args = (f"-R={requirement}",) if requirement else ()
     for path in (*dylibs, *bundles.values()):
-        args = ["--verify", "--strict", "--all-architectures"]
-        if options.mode == "signed":
-            leaf_oid = {"development": "1.2.840.113635.100.6.1.12",
-                        "developer-id": "1.2.840.113635.100.6.1.13"}[channel]
-            requirement = (f'anchor apple generic and certificate leaf[subject.OU] = '
-                           f'"{options.team_id}" and certificate leaf[field.{leaf_oid}] exists')
-            args.extend(("-R", requirement))
-        command("/usr/bin/codesign", *args, path)
+        command("/usr/bin/codesign", *verify_args, *team_args, path)
+    broker_requirement = f'identifier "{broker_id}"'
+    if requirement:
+        broker_requirement = f"{requirement} and {broker_requirement}"
+    command("/usr/bin/codesign", *verify_args, f"-R={broker_requirement}", broker)
     command("/usr/bin/codesign", "--verify", "--deep", "--strict", "--all-architectures",
             bundles["host"])
 

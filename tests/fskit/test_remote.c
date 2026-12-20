@@ -176,7 +176,9 @@ main(int argc, char **argv)
 	zfs_item_attrs_t attr;
 	zfs_dirent_t ent;
 	EXPECT(zfs_fskit_remote_probe("unknown", &guid), ENOENT);
-	EXPECT(zfs_fskit_remote_probe(pool, &guid), 0);
+	bool advertised;
+	EXPECT(zfs_fskit_remote_probe_access(pool, &guid, &advertised), 0);
+	REQUIRE(advertised == read_only);
 	REQUIRE(guid);
 	test_handshake(guid);
 	EXPECT(zfs_fskit_remote_open(pool, guid ^ 1, &r), ESTALE);
