@@ -1,221 +1,148 @@
-# OpenZFS on FSKit — Proof of Concept
+# OpenZFS on macOS with FSKit
 
-This branch contains a proof-of-concept FSKit filesystem extension for
-OpenZFS on macOS.  It mounts ZFS pools using Apple's FSKit framework
-instead of the legacy IOKit kext (`org.openzfsonosx.zfs`).
+This experimental branch adds a user-space RAIDZ1 service and a writable
+FSKit client to the [upstream FSKit prototype](https://github.com/openzfsonosx/openzfs-fork/tree/820288f3131f5aeb4782063f6324fb77db827b03).
+It runs the OpenZFS storage engine in an ordinary process on Apple Silicon.
 
-Maintained by Jorgen Lundman — [OpenZFS on OS X](https://openzfsonosx.org/)
+**Use only disposable test data.** The writable path accepts four private
+regular files. Each image created by the CLI has a logical size of 128 MiB.
+The original block-device path stays read-only. There is no supported way
+to use this branch as a raw SSD array. Four images on one physical disk
+cannot protect against failure of that disk.
 
----
+## Build and test
 
-## What Works
-
-The full read path is functional end-to-end:
-
-- Pool probe via vdev label read through `FSBlockDeviceResource`
-- Pool import (`spa_import` via pre-opened fd — sandbox-safe)
-- Complete FSKit lifecycle: probe → check → activate → mount
-- `ls`, `cat`, correct timestamps, ownership, and permissions
-- Tested against pools created on Solaris/illumos and Linux
-
-```
-/dev/disk4 on /Volumes/tank (zfs, local, nodev, nosuid, noowners, noatime, fskit)
-
-$ ls -la /Volumes/tank/
-drwxr-xr-x  3 lundman  staff    4 May 29 09:21 .
--rw-r--r--  1 lundman  staff   11 May 29 09:21 file.txt
-drwxr-xr-x  2 lundman  staff    2 May 29 09:21 HelloWorld
-
-$ cat /Volumes/tank/file.txt
-HelloWorld
-```
-
----
-
-## Building
-
-### Prerequisites
+Use an Apple Silicon Mac, Xcode with the macOS 27 SDK, Homebrew, and a short,
+writable source path. The local test socket path must fit in 103 bytes.
+Run these commands from the repository root as an ordinary user.
 
 ```sh
-brew install automake libtool gawk coreutils
+brew install autoconf automake libtool gawk coreutils gnu-sed gettext openssl@3 pkgconf
+./scripts/fskit-build.sh
+make check-fskit
 ```
 
-### FSKit build
+The build selects `--with-config=user --enable-fskit`. It builds the local
+service, clients, tests and an extension bundle for development.
+It does not install a driver, register the extension, mount a volume or
+change boot security. Autotools may refresh tracked files under `config/`.
+Use a fresh checkout for reproducible builds.
+
+See [test results and coverage limits](tests/fskit/README.md).
+The [test runner](tests/fskit/run.sh) creates its own images under
+`.local-build/`. It verifies the pool topology, root dataset, snapshots,
+scrub results, replacement, recovery, and file operations across independent
+processes. One test destroys the data region of a single generated member
+while preserving its labels. Another removes an entire member from the
+fixture. The tests compare the recovered data with synthetic payloads.
+
+Two tests exercise the Objective-C callbacks. One uses a simulated backend
+to inject errors. [The other](tests/fskit/test_volume.m) calls the URL and
+volume entry points with a live service, real OpenZFS and stand-ins for
+the options and mutable buffer supplied by FSKit. A system mount and Finder
+access still need testing on a signed development installation.
+
+## Try a disposable pool
+
+The CLI creates images exclusively. Supply absolute paths to new files.
+Keep these paths and their directory private. A failed operation may leave
+new files behind for inspection. Use a fresh directory for another run.
 
 ```sh
-./autogen.sh
-./configure --enable-fskit \
-    CPPFLAGS="-I${HOMEBREW_PREFIX}/opt/gettext/include \
-              -I${HOMEBREW_PREFIX}/opt/openssl/include" \
-    LDFLAGS="-L${HOMEBREW_PREFIX}/opt/gettext/lib/ \
-             -L${HOMEBREW_PREFIX}/opt/openssl/lib"
-make -j $(($(sysctl -n hw.ncpu)+1))
+umask 077
+mkdir -p .local-build
+lab=$(mktemp -d "$PWD/.local-build/demo.XXXXXX")
+set -- "$lab/1" "$lab/2" "$lab/3" "$lab/4"
+./zfs-fskit-pool create fskit_lab "$@"
+./zfs-fskit-pool status fskit_lab "$@"
+./zfs-fskit-pool snapshot fskit_lab "$@" before
+./zfs-fskit-pool scrub fskit_lab "$@"
+./zfs-fskit-pool replace fskit_lab "$@" 2 "$lab/5"
+set -- "$1" "$lab/5" "$3" "$4"
+./zfs-fskit-pool status fskit_lab "$@"
 ```
 
-`--enable-fskit` builds the `ZFSFSKit.appex` extension and the `zfsd`
-management daemon.  It replaces the `/dev/zfs` ioctl interface with a
-UNIX socket transport.
-
-### Install
+Each maintenance command imports and exports the pool. Even `status` performs
+a writable import. Stop the foreground service before maintenance.
+`replace` takes a one-based slot and a new filename. It waits for the
+resilver and verifies the final topology. The old file is left in place.
+To recover an exported pool with exactly one missing member, pass a dash
+for that member and supply a new replacement path.
 
 ```sh
-sudo scripts/copy_macos.sh          # installs kext (legacy)
-# or for FSKit:
-sudo cp -R cmd/os/macos/ZFSFSKit/ZFSFSKit.appex \
-          /Library/ExtensionKit/Extensions/
+# For the example above, only if member 3 has actually been lost
+./zfs-fskit-pool recover fskit_lab "$1" "$2" - "$4" "$lab/6"
+set -- "$1" "$2" "$lab/6" "$4"
+./zfs-fskit-pool scrub fskit_lab "$@"
 ```
 
-The extension requires the `com.apple.developer.fskit.fsmodule` entitlement
-(currently only available via Apple's developer program or with ADHOC signing
-for local testing).
+To run the local protocol tests manually on a fresh, empty test pool, start
+the service with an explicit test endpoint. The fixture name must be
+`fskit_lab`. Stop it with Ctrl-C after the test client exits.
 
----
-
-## Architecture
-
-The FSKit port embeds libzpool directly in the extension process.  All
-ZFS engine operations (pool import, DMU reads, SA attribute lookups) run
-in userspace inside the `ZFSFSKit.appex` sandbox.
-
-```
-fskitd
-  └─ ZFSFSKit.appex (sandboxed)
-       ├─ ZFSFileSystem.m   — probe, check, load (spa_import via pre-opened fd)
-       ├─ ZFSVolume.m       — VFS ops: getattr, lookup, readdir, read
-       └─ zfs_fskit.c       — pure-C bridge to libzpool (DMU, SA, ZAP)
-
-zfsd                        — management daemon (ZFS_IOC_* over UNIX socket)
+```sh
+export ZFS_FSKIT_SOCKET="$lab/s"
+./zfs-fskit-pool serve fskit_lab "$@"
 ```
 
-Block device I/O uses the fd that FSKit opens and holds in the extension
-process.  DKIOC ioctls blocked by the App Sandbox are replaced by a
-path→size registry (`lib/libspl/os/macos/fskit_posix.c`).
+From another shell in the build directory, set `ZFS_FSKIT_SOCKET` to the
+same absolute socket path. Run `./fskit-remote-test write` once, then
+`./fskit-remote-test verify`. The client creates test data and expects a
+specific directory layout.
 
----
+## Architecture and safety boundaries
 
-## Key Technical Findings
+- [Pool code](cmd/os/macos/zfsd/fskit_pool.c) validates labels and the
+  four-member, single-parity topology. Each supplied label must carry the
+  `openzfs-fskit-lab-v1` pool comment before import. This prevents accidental
+  selection of an unrelated pool. A comment cannot authenticate an image.
+  The service keeps an exclusive lock on each
+  image, rejects symlinks, aliases, and non-private files, and supplies
+  duplicated descriptors to libzpool through an FSKit-only hook. A path
+  found in pool metadata cannot grant access to another file.
+- [The service](cmd/os/macos/zfsd/fskit_service.c) runs in the foreground
+  without root privileges. It serves one root dataset to one client at a
+  time. The Unix socket requires a private parent directory and peers with
+  the same effective user ID. Any process of that user with access to the
+  socket is trusted. The protocol exposes file operations on known handles.
+  Pool management and device selection are local CLI operations. A broken
+  connection invalidates its handles. Normal unmount can report a sync error
+  until forced deactivation. Operations are never replayed on another pool.
+- [The ZPL bridge](cmd/os/macos/ZFSFSKit/zfs_fskit.c) implements create,
+  lookup, enumeration, read, write, truncate, rename, links, unlink, reclaim
+  and sync. It checks pool identity and file membership before mutation.
+  The service uses its own credentials for new files. It supports the
+  case-sensitive, unencrypted root dataset created by this tool.
+- [The extension](cmd/os/macos/ZFSFSKit/ZFSFileSystem.m) routes an explicit
+  `zfs://localhost/<pool>` resource to the local client. The URL cannot
+  select a network host, port or filesystem path. A block resource continues
+  to use an embedded read-only engine. The legacy `zfsd` ioctl bridge is
+  outside this workflow.
 
-Things that were not obvious from the FSKit documentation:
+## Signing and remaining work
 
-**1. `startCheckWithTask:` must complete asynchronously**
+The SDK build alone does not grant FSKit privileges. For a signed deployment
+the extension and service need the same developer-owned
+[App Group](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.application-groups).
+Replace the sample identifiers in both entitlement templates under
+`cmd/os/macos/ZFSFSKit/` and set `FSKIT_APP_GROUP` to the matching value
+when building both binaries. The extension requires the FSKit module
+entitlement and App Sandbox. The optional macOS 27 activator uses the
+FSClient mount API and requires the corresponding mount entitlement.
+The extension ignores `ZFS_FSKIT_SOCKET`. Both peers use the group container
+for signed operation. The build does not package or sign Homebrew libraries.
 
-Calling `[task didCompleteWithError:nil]` synchronously causes fskitd to
-receive "task completed" before "task started" over XPC, and it rejects
-the operation with `FSKitErrorDomain Code=27503 "Task didn't start yet"`.
-The fix is a `dispatch_after` with at least a 1 ms delay.
+Production use needs independent on-disk compatibility testing, real
+device arbitration, crash and power-loss tests, full attribute and ACL
+semantics, extended attributes, multi-user access checks, multiple datasets,
+and deployment tests. The prototype has no zvol publication, background
+fault-monitoring service or general-purpose `zpool`/`zfs` compatibility.
+Use only trusted images generated by this build. A malformed filesystem
+may still trigger libzpool assertions.
 
-**2. `app-sandbox=true` is required in entitlements**
+## Upstream and licensing
 
-ExtensionKit rejects the extension without `com.apple.security.app-sandbox=true`,
-even though sandboxing a filesystem extension seems counterintuitive.  This
-must be paired with `com.apple.developer.fskit.fsmodule=true`.
-
-**3. Container identifier must equal volume identifier**
-
-For `FSUnaryFileSystem`, the `FSContainerIdentifier` returned in
-`probeResource:` must exactly match the `FSVolumeIdentifier` used when
-constructing the `FSVolume`.  A mismatch causes `loadResource:` to fail
-with EAGAIN "unexpected container state".
-
-**4. spa async thread asserts `spa_writeable` in read-only mode**
-
-After `spa_import` with `SPA_MODE_READ`, the spa async thread processes
-`SPA_ASYNC_CONFIG_UPDATE`, which calls `vdev_config_dirty()`, which has
-`ASSERT(spa_writeable(spa))`.  Fixed in `module/zfs/spa.c` with the same
-`spa_writeable()` guard used elsewhere in that file.
-
-**5. FTAG mismatch across function boundaries crashes rrwlock in debug builds**
-
-`FTAG` expands to `__func__`.  When `dmu_objset_hold` and `dmu_objset_rele`
-are called from different functions, the hold and release tags differ.  In
-debug libzpool, `rrwlock` is in `rr_track_all` mode and asserts when the
-hold tag cannot be found in the reader list.  Fix: use a single named tag
-constant across paired hold/release sites that span function boundaries.
-
----
-
-## What's Missing for Production
-
-### Hard blockers
-
-**1. Management plane — no `/dev/zfs` equivalent**
-
-Every ZFS management tool (`zpool`, `zfs`, `zdb`, `zed`) communicates via
-`/dev/zfs` ioctls (`ZFS_IOC_*`).  Without an equivalent IPC mechanism:
-
-- No pool create, destroy, scrub, resilver, or status
-- No snapshots, clones, send/receive, or property management
-- No ZFS event daemon for fault handling
-
-This branch includes a minimal `zfsd` socket daemon as a starting point,
-but it is not a production solution.  The mechanism needs to be defined by
-Apple as part of the FSKit contract.
-
-**2. Zvols — no virtual block device publication**
-
-ZFS Volumes (zvols) are block devices backed by the pool — used for VM
-disks, iSCSI targets, and swap.  The kext uses `IOBlockStorageDevice` to
-publish them into the IOKit namespace.  There is no userspace equivalent.
-DriverKit's `IOUserBlockStorageDevice` is the closest analog, but IOKit
-matching is hardware-triggered and cannot be driven by pool contents
-discovered at import time.
-
-**3. N:M — multiple devices per pool, multiple datasets per mount**
-
-- **N devices → 1 pool**: Mirrors and RAIDZ span multiple block devices.
-  FSKit's model is one `FSBlockDeviceResource` per activation.  There is
-  no multi-resource activation concept.  (This PoC works only because it
-  uses a single-vdev file pool.)
-
-- **1 pool → M mounts**: A pool typically contains multiple datasets, each
-  with its own mountpoint.  `FSUnaryFileSystem` is explicitly one volume
-  per activation.  There is no mechanism for one pool import to produce
-  multiple mounted volumes.
-
-### Secondary gaps
-
-- **ARC memory limits** — ZFS's Adaptive Replacement Cache is designed to
-  use a significant portion of RAM.  Sandbox memory limits constrain it.
-
-- **Background operations** — Pool scrub and vdev resilver (RAID rebuild)
-  are long-running tasks essential for data integrity.  There is no
-  mechanism for an FSKit extension to run sustained background work while
-  mounted.
-
-- **No unified buffer cache integration** — All reads go through the
-  extension process.  `mmap` performance is affected by the lack of kernel
-  page cache sharing.
-
-- **NFS/SMB re-export** — Correctness of persistent file IDs, `fsid`
-  stability, and server-side locking under FSKit needs validation for the
-  NAS use case.
-
----
-
-## Questions for Apple
-
-1. What is the roadmap for `com.apple.developer.fskit.fsmodule` general
-   availability for third-party filesystem developers?
-
-2. Is there a recommended pattern for a filesystem extension to expose a
-   management interface to non-sandboxed privileged tools?
-
-3. Is multi-resource activation (multiple `FSBlockDeviceResource` objects
-   for one filesystem instance) planned?  Is there a pattern for one
-   extension activation to produce multiple mount points?
-
-4. What is the intended path for publishing virtual block devices from a
-   filesystem extension (zvol-equivalent)?
-
-5. What is the recommended pattern for long-running background tasks
-   (scrub, resilver) while a volume is mounted?
-
----
-
-## Repository
-
-This is a fork of [openzfs/zfs](https://github.com/openzfs/zfs) maintained
-for macOS.  The FSKit work lives on the `FSKit` branch.
-
-OpenZFS is released under a CDDL license.
-See the NOTICE, LICENSE and COPYRIGHT files; `UCRL-CODE-235197`
+The [original branch notes](https://github.com/openzfsonosx/openzfs-fork/blob/820288f3131f5aeb4782063f6324fb77db827b03/README.md)
+document the initial FSKit read-only prototype and its integration findings.
+OpenZFS is released under the CDDL. See [NOTICE](NOTICE), [LICENSE](LICENSE)
+and [COPYRIGHT](COPYRIGHT). UCRL-CODE-235197.

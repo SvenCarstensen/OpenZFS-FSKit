@@ -83,6 +83,10 @@
 static void
 zfs_mount_seticon(const char *mountpoint)
 {
+#if defined(FSKIT) || !defined(KERNEL_MODPREFIX)
+	/* User-space builds have no kext bundle to supply a volume icon. */
+	(void) mountpoint;
+#else
 	/* For a root file system, add a volume icon. */
 	ssize_t attrsize;
 	uint16_t finderinfo[16];
@@ -149,6 +153,7 @@ out:
 		fclose(srcfp);
 	if (path != NULL)
 		free(path);
+#endif
 }
 
 static void

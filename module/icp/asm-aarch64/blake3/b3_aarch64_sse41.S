@@ -159,7 +159,7 @@ compress_pre:
 #ifndef __APPLE__
 	ldr	q4, [x8, :lo12:.LCPI1_0]
 #else
-	ldr	q4, [x8, :lo12:.LCPI1_0@PAGEOFF]
+	ldr	q4, [x8, .LCPI1_0@PAGEOFF]
 #endif
 	ldr	q5, [x1, #16]
 #ifndef __APPLE__
@@ -181,7 +181,7 @@ compress_pre:
 	ldr	q0, [x8, :lo12:.LCPI1_1]
 	adrp	x8, .LCPI1_2
 #else
-	ldr	q0, [x8, :lo12:.LCPI1_1@PAGEOFF]
+	ldr	q0, [x8, .LCPI1_1@PAGEOFF]
 	adrp	x8, .LCPI1_2@PAGE
 #endif
 	eor	v1.16b, v16.16b, v1.16b
@@ -197,7 +197,7 @@ compress_pre:
 #ifndef __APPLE__
 	ldr	q1, [x8, :lo12:.LCPI1_2]
 #else
-	ldr	q1, [x8, :lo12:.LCPI1_2@PAGEOFF]
+	ldr	q1, [x8, .LCPI1_2@PAGEOFF]
 #endif
 	add	x8, x2, #32
 	tbl	v7.16b, { v7.16b }, v1.16b
@@ -763,7 +763,7 @@ zfs_blake3_hash_many_sse41:
 #ifndef __APPLE__
 	ldr	q0, [x12, :lo12:.LCPI3_0]
 #else
-	ldr	q0, [x12, :lo12:.LCPI3_0@PAGEOFF]
+	ldr	q0, [x12, .LCPI3_0@PAGEOFF]
 #endif
 	dup	v1.4s, w13
 	movi	v13.4s, #64
@@ -774,7 +774,7 @@ zfs_blake3_hash_many_sse41:
 #ifndef __APPLE__
 	ldr	q1, [x11, :lo12:.LCPI3_1]
 #else
-	ldr	q1, [x11, :lo12:.LCPI3_1@PAGEOFF]
+	ldr	q1, [x11, .LCPI3_1@PAGEOFF]
 #endif
 	movk	w13, #15470, lsl #16
 	movk	w14, #42319, lsl #16
@@ -949,7 +949,7 @@ zfs_blake3_hash_many_sse41:
 #ifndef __APPLE__
 	ldr	q18, [x10, :lo12:.LCPI3_2]
 #else
-	ldr	q18, [x10, :lo12:.LCPI3_2@PAGEOFF]
+	ldr	q18, [x10, .LCPI3_2@PAGEOFF]
 #endif
 	orr	v13.16b, v17.16b, v26.16b
 	orr	v24.16b, v24.16b, v29.16b
@@ -2014,15 +2014,15 @@ zfs_blake3_hash_many_sse41:
 	ldr	q0, [x11, :lo12:.LCPI3_1]
 #else
 	adrp	x12, .LCPI3_3@PAGE
-	ldr	q0, [x11, :lo12:.LCPI3_1@PAGEOFF]
+	ldr	q0, [x11, .LCPI3_1@PAGEOFF]
 #endif
 	orr	w11, w7, w6
 #ifndef __APPLE__
 	ldr	q2, [x10, :lo12:.LCPI3_2]
 	ldr	q1, [x12, :lo12:.LCPI3_3]
 #else
-	ldr	q2, [x10, :lo12:.LCPI3_2@PAGEOFF]
-	ldr	q1, [x12, :lo12:.LCPI3_3@PAGEOFF]
+	ldr	q2, [x10, .LCPI3_2@PAGEOFF]
+	ldr	q1, [x12, .LCPI3_3@PAGEOFF]
 #endif
 	and	x12, x5, #0x1
 .LBB3_8:

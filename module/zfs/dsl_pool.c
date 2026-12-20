@@ -40,6 +40,9 @@
 #include <sys/zap.h>
 #include <sys/zio.h>
 #include <sys/zfs_context.h>
+#if defined(FSKIT) && !defined(_KERNEL)
+#include <libzpool.h>
+#endif
 #include <sys/fs/zfs.h>
 #include <sys/zfs_znode.h>
 #include <sys/spa_impl.h>
@@ -554,6 +557,9 @@ dsl_pool_create(spa_t *spa, nvlist_t *zplprops __attribute__((unused)),
 	rrw_exit(&ds->ds_bp_rwlock, FTAG);
 #ifdef _KERNEL
 	zfs_create_fs(os, kcred, zplprops, tx);
+#elif defined(FSKIT)
+	if (zplprops != NULL)
+		libzpool_create_zpl(os, zplprops, tx);
 #endif
 	dsl_dataset_rele_flags(ds, DS_HOLD_FLAG_DECRYPT, FTAG);
 

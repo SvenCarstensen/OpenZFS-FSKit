@@ -12,6 +12,7 @@
 #define	ZFS_FSKIT_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <time.h>
 #include <sys/types.h>	/* off_t */
@@ -36,6 +37,7 @@ typedef struct zfs_item_attrs {
 	struct timespec	mtime;
 	struct timespec	ctime;
 	struct timespec btime;	/* birth time */
+	uint64_t	parent_id;	/* ZPL parent, canonical for directories */
 } zfs_item_attrs_t;
 
 /* A single directory entry returned by zfs_fskit_readdir_next(). */
@@ -55,6 +57,22 @@ typedef struct zfs_dirent {
  * Must be called once before any other zfs_fskit_* functions.
  */
 void zfs_fskit_init(void);
+
+/* The isolated file-vdev service uses this instead of zfs_fskit_init(). */
+int zfs_fskit_init_writable_engine(void);
+void zfs_fskit_fini_writable_engine(void);
+
+/*
+ * Permit mutations of the named open root dataset only if all of its
+ * physical vdevs are regular files in the supplied absolute path list.
+ * The service must verify ownership of the test pool and pin its files
+ * before importing it. Quiesce requests and disable writes before export
+ * or any vdev reconfiguration.
+ */
+int zfs_fskit_enable_test_writes(const char *_Nonnull pool,
+    uint64_t expected_guid, const char *_Nonnull const *_Nonnull vdev_paths,
+    size_t count);
+void zfs_fskit_disable_test_writes(const char *_Nonnull pool);
 
 /* ------------------------------------------------------------------ */
 /* Pool probe / import / export */
@@ -181,6 +199,42 @@ int zfs_fskit_read(const char *_Nonnull poolname,
     size_t length,
     void *_Nonnull buf,
     size_t *_Nonnull actual_out);
+
+int zfs_fskit_statfs(const char *_Nonnull pool,
+    uint64_t *_Nonnull available_bytes, uint64_t *_Nonnull used_bytes,
+    uint64_t *_Nonnull available_objects, uint64_t *_Nonnull used_objects);
+
+/*
+ * Mutations return errno. Names are single components. create accepts
+ * S_IFREG and S_IFDIR with mode bits. Namespace operations check the
+ * caller's object IDs while holding the same lock as lookups.
+ */
+int zfs_fskit_create(const char *_Nonnull pool, uint64_t parent,
+    const char *_Nonnull name, uint32_t mode, uint32_t uid, uint32_t gid,
+    uint64_t *_Nonnull obj);
+int zfs_fskit_symlink(const char *_Nonnull pool, uint64_t parent,
+    const char *_Nonnull name, const char *_Nonnull target, uint32_t uid,
+    uint32_t gid, uint64_t *_Nonnull obj);
+/* target includes a trailing NUL. Returns ERANGE if capacity is too small. */
+int zfs_fskit_readlink(const char *_Nonnull pool, uint64_t obj,
+    char *_Nonnull target, size_t capacity);
+int zfs_fskit_link(const char *_Nonnull pool, uint64_t obj, uint64_t parent,
+    const char *_Nonnull name);
+int zfs_fskit_write(const char *_Nonnull pool, uint64_t obj, off_t offset,
+    size_t length, const void *_Nonnull buf, size_t *_Nonnull actual);
+int zfs_fskit_truncate(const char *_Nonnull pool, uint64_t obj, uint64_t size);
+int zfs_fskit_unlink(const char *_Nonnull pool, uint64_t parent,
+    const char *_Nonnull name, uint64_t expected_obj, bool is_dir);
+/* Pass dst_obj=0 if the destination must be absent. */
+int zfs_fskit_rename(const char *_Nonnull pool,
+    uint64_t src_parent, const char *_Nonnull src_name, uint64_t src_obj,
+    uint64_t dst_parent, const char *_Nonnull dst_name, uint64_t dst_obj,
+    bool replace);
+/* Call only after FSKit releases the final reference to the item. */
+int zfs_fskit_reclaim(const char *_Nonnull pool, uint64_t obj);
+/* Finish interrupted unlinks after import, before publishing any handles. */
+int zfs_fskit_drain_unlinked(const char *_Nonnull pool);
+int zfs_fskit_sync(const char *_Nonnull pool);
 
 #ifdef __cplusplus
 }

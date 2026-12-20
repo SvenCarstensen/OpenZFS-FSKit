@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: CDDL-1.0
+#ifndef ZFS_FSKIT_CLIENT_H
+#define ZFS_FSKIT_CLIENT_H
+
+#include <stdbool.h>
+#include "zfs_fskit.h"
+
+/* A mount is bound to a single daemon connection. Never reconnect a stale
+ * item handle to a daemon that may have recycled the object number. */
+typedef struct zfs_fskit_remote zfs_fskit_remote_t;
+
+#pragma clang assume_nonnull begin
+int zfs_fskit_remote_probe(const char *, uint64_t *);
+int zfs_fskit_remote_open(const char *, uint64_t, zfs_fskit_remote_t *_Nullable *_Nonnull);
+void zfs_fskit_remote_close(zfs_fskit_remote_t *_Nullable);
+int zfs_fskit_remote_root_obj(zfs_fskit_remote_t *, uint64_t *);
+int zfs_fskit_remote_statfs(zfs_fskit_remote_t *, uint64_t *, uint64_t *,
+    uint64_t *, uint64_t *);
+int zfs_fskit_remote_getattr(zfs_fskit_remote_t *, uint64_t, zfs_item_attrs_t *);
+int zfs_fskit_remote_lookup(zfs_fskit_remote_t *, uint64_t, const char *,
+    uint64_t *);
+int zfs_fskit_remote_readdir_next(zfs_fskit_remote_t *, uint64_t, uint64_t,
+    zfs_dirent_t *, zfs_item_attrs_t *_Nullable);
+int zfs_fskit_remote_read(zfs_fskit_remote_t *, uint64_t, off_t, size_t,
+    void *, size_t *);
+int zfs_fskit_remote_create(zfs_fskit_remote_t *, uint64_t, const char *,
+    uint32_t, uint32_t, uint32_t, uint64_t *);
+int zfs_fskit_remote_symlink(zfs_fskit_remote_t *, uint64_t, const char *,
+    const char *, uint32_t, uint32_t, uint64_t *);
+int zfs_fskit_remote_readlink(zfs_fskit_remote_t *, uint64_t, char *, size_t);
+int zfs_fskit_remote_link(zfs_fskit_remote_t *, uint64_t, uint64_t, const char *);
+int zfs_fskit_remote_write(zfs_fskit_remote_t *, uint64_t, off_t, size_t,
+    const void *, size_t *);
+int zfs_fskit_remote_truncate(zfs_fskit_remote_t *, uint64_t, uint64_t);
+int zfs_fskit_remote_unlink(zfs_fskit_remote_t *, uint64_t, const char *,
+    uint64_t, bool);
+int zfs_fskit_remote_rename(zfs_fskit_remote_t *, uint64_t, const char *,
+    uint64_t, uint64_t, const char *, uint64_t, bool);
+int zfs_fskit_remote_reclaim(zfs_fskit_remote_t *, uint64_t);
+int zfs_fskit_remote_sync(zfs_fskit_remote_t *);
+#pragma clang assume_nonnull end
+#endif

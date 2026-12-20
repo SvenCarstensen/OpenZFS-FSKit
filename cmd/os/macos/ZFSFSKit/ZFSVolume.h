@@ -1,11 +1,5 @@
 /*
  * Copyright (c) 2025 Jorgen Lundman <lundman@lundman.net>
- *
- * ZFSVolume.h — FSVolume subclass for one ZFS pool.
- *
- * ZFSVolume implements the FSVolumeOperations protocol (which also pulls in
- * FSVolumePathConfOperations).  For the PoC all mutating operations return
- * EROFS; the read path (getAttributes, lookup, enumerate) is wired to libzpool.
  */
 
 #pragma once
@@ -15,35 +9,26 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/*
- * ZFSItem — FSItem subclass that carries the ZFS DMU object number.
- *
- * FSItem is fully opaque (no public init, no properties).  We subclass it to
- * attach the ZFS object ID we need for every VFS operation.
- * Instantiation: [ZFSItem itemWithObjID:obj_number]
- */
-@interface ZFSItem : FSItem
-@property (nonatomic) uint64_t objID;
-@property (nonatomic) uint64_t parentObjID;   /* parent dir's DMU obj number */
-+ (instancetype)itemWithObjID:(uint64_t)objID;
-+ (instancetype)itemWithObjID:(uint64_t)objID parentObjID:(uint64_t)parentObjID;
-@end
+typedef struct zfs_fskit_remote zfs_fskit_remote_t;
 
-/*
- * ZFSVolume — one imported ZFS pool presented as an FSKit volume.
- *
- * FSVolumeOperations extends FSVolumePathConfOperations, so a single
- * conformance declaration covers both.
- */
-@interface ZFSVolume : FSVolume <FSVolumeOperations>
+@interface ZFSVolume : FSVolume <FSVolumeOperations, FSVolumeReadWriteOperations,
+    FSVolumeOpenCloseOperations>
 
-/*
- * The poolGUID must match the GUID used when building the FSContainerIdentifier
- * in probeResource:, because FSKit requires: for unary file systems, the
- * container identifier == the volume identifier (FSContainer.h comment).
- */
+/* A block resource uses the embedded read-only engine. */
 - (instancetype)initWithPoolName:(NSString *)poolName poolGUID:(uint64_t)poolGUID;
 
+/* Takes ownership of remote; the URL volume honors a read-only mount option. */
+- (instancetype)initWithPoolName:(NSString *)poolName
+                        poolGUID:(uint64_t)poolGUID
+                          remote:(zfs_fskit_remote_t * _Nullable)remote
+                        readOnly:(BOOL)readOnly;
+
+/* Used by both deactivation and resource unload. Idempotent. */
+- (int)finishWithForce:(BOOL)force;
+
 @end
+
+NSUUID *ZFSPoolUUID(uint64_t poolGUID);
+BOOL ZFSReadOnlyMountRequested(FSTaskOptions * _Nullable options);
 
 NS_ASSUME_NONNULL_END

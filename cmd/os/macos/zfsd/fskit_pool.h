@@ -1,0 +1,43 @@
+/* SPDX-License-Identifier: CDDL-1.0 */
+#ifndef FSKIT_POOL_H
+#define FSKIT_POOL_H
+
+#include <stdint.h>
+#include <sys/fs/zfs.h>
+#include <sys/nvpair.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define	FSKIT_POOL_VDEVS	4
+
+/*
+ * Initialize the isolated userspace engine once, before opening a pool.
+ * Export the pool and release filesystem handles before shutting down.
+ * Operations return errno values. Only one pool can be open at a time.
+ */
+int fskit_pool_init(void);
+void fskit_pool_fini(void);
+int fskit_pool_create(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS]);
+int fskit_pool_import(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS]);
+int fskit_pool_export(const char *pool);
+int fskit_pool_guid(const char *pool, uint64_t *guid);
+/* The caller frees the returned status with nvlist_free(). */
+int fskit_pool_status(const char *pool, nvlist_t **config);
+int fskit_pool_snapshot(const char *pool, const char *snapshot);
+int fskit_pool_scrub(const char *pool);
+int fskit_pool_replace(const char *pool, const char *old_path,
+    const char *new_path);
+int fskit_pool_wait(const char *pool, zpool_wait_activity_t activity);
+/* Repair an exported pool given three surviving members and one NULL slot. */
+int fskit_pool_recover(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS], const char *new_path);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -61,7 +61,7 @@ fdatasync(int fd)
 #endif
 
 static inline int
-pipe2(int fildes[2], int flags)
+spl_pipe2(int fildes[2], int flags)
 {
 	int rv;
 	int old;
@@ -87,6 +87,9 @@ pipe2(int fildes[2], int flags)
 	}
 	return (0);
 }
+
+/* New SDKs declare pipe2 even for older deployment targets. */
+#define	pipe2	spl_pipe2
 
 #if !defined(MAC_OS_X_VERSION_10_12) || \
 	(MAC_OS_X_VERSION_MIN_REQUIRED < MAC_OS_X_VERSION_10_12)

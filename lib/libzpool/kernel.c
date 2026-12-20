@@ -541,6 +541,30 @@ zvol_rename_minors(spa_t *spa, const char *oldname, const char *newname,
 	(void) spa, (void) oldname, (void) newname, (void) async;
 }
 
+#ifdef FSKIT
+static libzpool_file_open_t *file_open_hook;
+static libzpool_zpl_create_t *zpl_create_hook;
+
+void
+kernel_set_file_open_hook(libzpool_file_open_t *hook)
+{
+	file_open_hook = hook;
+}
+
+void
+kernel_set_zpl_create_hook(libzpool_zpl_create_t *hook)
+{
+	zpl_create_hook = hook;
+}
+
+void
+libzpool_create_zpl(objset_t *os, nvlist_t *props, dmu_tx_t *tx)
+{
+	if (zpl_create_hook != NULL)
+		zpl_create_hook(os, props, tx);
+}
+#endif
+
 /*
  * Open file
  *
@@ -559,6 +583,16 @@ zfs_file_open(const char *path, int flags, int mode, zfs_file_t **fpp)
 	int old_umask = 0;
 	zfs_file_t *fp;
 	struct stat64 st;
+
+#ifdef FSKIT
+	if (file_open_hook != NULL) {
+		err = file_open_hook(path, flags, &fd);
+		if (err != 0)
+			return (err);
+		dump_fd = -1;
+		goto opened;
+	}
+#endif
 
 	if (!(flags & O_CREAT) && stat64(path, &st) == -1)
 		return (errno);
@@ -606,6 +640,9 @@ zfs_file_open(const char *path, int flags, int mode, zfs_file_t **fpp)
 		dump_fd = -1;
 	}
 
+#ifdef FSKIT
+opened:
+#endif
 	(void) fcntl(fd, F_SETFD, FD_CLOEXEC);
 
 	fp = umem_zalloc(sizeof (zfs_file_t), UMEM_NOFAIL);
@@ -907,6 +944,10 @@ zfs_file_off(zfs_file_t *fp)
 int
 zfs_file_unlink(const char *path)
 {
+#ifdef FSKIT
+	if (file_open_hook != NULL)
+		return (EACCES);
+#endif
 	return (remove(path));
 }
 

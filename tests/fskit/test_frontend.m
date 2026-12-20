@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: CDDL-1.0
+
+#import "ZFSVolume.h"
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "fskit_client.h"
+
+static const uint64_t fixture_guid = 42;
+static const uint64_t root_object = 34, child_object = 35;
+static unsigned probe_count, open_count, close_count, export_count, reclaim_count;
+static unsigned remote_read_count, remote_write_count, remote_sync_count;
+static int probe_error, sync_error;
+
+struct zfs_fskit_remote {
+	char name[256];
+	char alias[256];
+	uint32_t mode;
+	bool created;
+	bool linked;
+	bool drop_on_sync;
+	bool disconnected;
+	unsigned char data[32];
+	size_t size;
+};
+
+int
+zfs_fskit_remote_probe(const char *pool, uint64_t *guid)
+{
+	probe_count++;
+	if (probe_error != 0)
+		return (probe_error);
+	if (strcmp(pool, "Fixture") != 0)
+		return (ENOENT);
+	*guid = fixture_guid;
+	return (0);
+}
+
+int
+zfs_fskit_remote_open(const char *pool, uint64_t guid, zfs_fskit_remote_t **out)
+{
+	assert(strcmp(pool, "Fixture") == 0 && guid == fixture_guid);
+	open_count++;
+	*out = calloc(1, sizeof (**out));
+	return (*out == NULL ? ENOMEM : 0);
+}
+
+void
+zfs_fskit_remote_close(zfs_fskit_remote_t *remote)
+{
+	close_count++;
+	free(remote);
+}
+
+int
+zfs_fskit_remote_root_obj(zfs_fskit_remote_t *remote, uint64_t *object)
+{
+	*object = root_object;
+	return (0);
+}
+
+int
+zfs_fskit_remote_statfs(zfs_fskit_remote_t *remote, uint64_t *available,
+    uint64_t *used, uint64_t *freeFiles, uint64_t *usedFiles)
+{
+	*available = 16 * 1024;
+	*used = 4 * 1024;
+	*freeFiles = 100;
+	*usedFiles = 2;
+	return (0);
+}
+
+int
+zfs_fskit_remote_getattr(zfs_fskit_remote_t *remote, uint64_t object,
+    zfs_item_attrs_t *attrs)
+{
+	if (object == child_object && !remote->created)
+		return (ENOENT);
+	assert(object == root_object || object == child_object);
+	*attrs = (zfs_item_attrs_t){
+		.obj_id = object,
+		.parent_id = root_object,
+		.mode = object == root_object ? S_IFDIR | 0755 : remote->mode,
+		.size = object == root_object ? 0 : remote->size,
+		.nlink = object == root_object ? 1 : remote->linked + (remote->alias[0] != 0),
+	};
+	return (0);
+}
+
+int
+zfs_fskit_remote_lookup(zfs_fskit_remote_t *remote, uint64_t dir,
+    const char *name, uint64_t *object)
+{
+	assert(dir == root_object);
+	if ((!remote->linked || strcmp(remote->name, name) != 0) &&
+	    strcmp(remote->alias, name) != 0)
+		return (ENOENT);
+	*object = child_object;
+	return (0);
+}
+
+int
+zfs_fskit_remote_readdir_next(zfs_fskit_remote_t *remote, uint64_t dir,
+    uint64_t cursor, zfs_dirent_t *entry, zfs_item_attrs_t *attrs)
+{
+	assert(dir == root_object);
+	if (!remote->linked || cursor != 0)
+		return (ENOENT);
+	strlcpy(entry->name, remote->name, sizeof (entry->name));
+	entry->obj_id = child_object;
+	entry->next_cookie = 16;
+	return (attrs != NULL ? zfs_fskit_remote_getattr(remote, child_object, attrs) : 0);
+}
+
+int
+zfs_fskit_remote_read(zfs_fskit_remote_t *remote, uint64_t object, off_t offset,
+    size_t length, void *buffer, size_t *actual)
+{
+	assert(object == child_object && remote->created && offset >= 0);
+	remote_read_count++;
+	if (remote->disconnected)
+		return (ESTALE);
+	*actual = (uint64_t)offset < remote->size ? MIN(length, remote->size - offset) : 0;
+	memcpy(buffer, remote->data + (size_t)MIN((uint64_t)offset, remote->size), *actual);
+	return (0);
+}
+
+int
+zfs_fskit_remote_create(zfs_fskit_remote_t *remote, uint64_t dir,
+    const char *name, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t *object)
+{
+	assert(dir == root_object && uid == geteuid() && gid == getegid());
+	if (remote->linked)
+		return (EEXIST);
+	strlcpy(remote->name, name, sizeof (remote->name));
+	remote->mode = mode;
+	remote->created = true;
+	remote->linked = true;
+	*object = child_object;
+	return (0);
+}
+
+int
+zfs_fskit_remote_write(zfs_fskit_remote_t *remote, uint64_t object, off_t offset,
+    size_t length, const void *buffer, size_t *actual)
+{
+	assert(object == child_object && remote->created && offset >= 0);
+	remote_write_count++;
+	if (remote->disconnected)
+		return (ESTALE);
+	if ((uint64_t)offset >= sizeof (remote->data))
+		return (ENOSPC);
+	*actual = MIN(length, sizeof (remote->data) - offset);
+	memcpy(remote->data + offset, buffer, *actual);
+	remote->size = MAX(remote->size, (size_t)offset + *actual);
+	return (*actual == length ? 0 : ENOSPC);
+}
+
+int
+zfs_fskit_remote_truncate(zfs_fskit_remote_t *remote, uint64_t object, uint64_t size)
+{
+	assert(object == child_object && remote->created && size <= sizeof (remote->data));
+	remote->size = size;
+	return (0);
+}
+
+int
+zfs_fskit_remote_unlink(zfs_fskit_remote_t *remote, uint64_t dir,
+    const char *name, uint64_t object, bool is_dir)
+{
+	assert(dir == root_object && object == child_object && !is_dir);
+	if (remote->linked && strcmp(remote->name, name) == 0)
+		remote->linked = false;
+	else if (strcmp(remote->alias, name) == 0)
+		remote->alias[0] = 0;
+	else
+		return (ESTALE);
+	return (0);
+}
+
+int
+zfs_fskit_remote_rename(zfs_fskit_remote_t *remote, uint64_t from,
+    const char *oldName, uint64_t object, uint64_t to, const char *newName,
+    uint64_t over, bool replace)
+{
+	assert(from == root_object && to == root_object && object == child_object);
+	assert(over == 0 && !replace && remote->linked);
+	if (strcmp(remote->name, oldName) != 0)
+		return (ESTALE);
+	strlcpy(remote->name, newName, sizeof (remote->name));
+	return (0);
+}
+
+int
+zfs_fskit_remote_reclaim(zfs_fskit_remote_t *remote, uint64_t object)
+{
+	assert(object == child_object);
+	reclaim_count++;
+	if (!remote->linked)
+		remote->created = false;
+	return (0);
+}
+
+int
+zfs_fskit_remote_sync(zfs_fskit_remote_t *remote)
+{
+	remote_sync_count++;
+	if (remote->disconnected)
+		return (ESTALE);
+	if (remote->drop_on_sync) {
+		remote->disconnected = true;
+		return (ECONNRESET);
+	}
+	return (sync_error);
+}
+
+int
+zfs_fskit_remote_symlink(zfs_fskit_remote_t *remote, uint64_t parent,
+    const char *name, const char *target, uint32_t uid, uint32_t gid, uint64_t *object)
+{
+	int rc = zfs_fskit_remote_create(remote, parent, name, S_IFLNK | 0777,
+	    uid, gid, object);
+	assert(strlen(target) < sizeof (remote->data));
+	if (rc == 0)
+		remote->size = strlcpy((char *)remote->data, target, sizeof (remote->data));
+	return (rc);
+}
+
+int
+zfs_fskit_remote_readlink(zfs_fskit_remote_t *remote, uint64_t object,
+    char *target, size_t capacity)
+{
+	assert(object == child_object && S_ISLNK(remote->mode));
+	if (remote->size >= capacity)
+		return (ERANGE);
+	memcpy(target, remote->data, remote->size + 1);
+	return (0);
+}
+
+int
+zfs_fskit_remote_link(zfs_fskit_remote_t *remote, uint64_t object,
+    uint64_t parent, const char *name)
+{
+	assert(object == child_object && parent == root_object);
+	strlcpy(remote->alias, name, sizeof (remote->alias));
+	return (0);
+}
+
+/* Fail any attempt to use a real block device. */
+void zfs_fskit_init(void) {}
+void fskit_register_device(const char *path, uint64_t size) { abort(); }
+void fskit_unregister_device(const char *path) { abort(); }
+int zfs_fskit_pool_import(const char *pool, uint64_t guid, const char *device) { abort(); }
+int zfs_fskit_pool_import_fd(const char *pool, uint64_t guid, int fd) { abort(); }
+void zfs_fskit_pool_export(const char *pool) { export_count++; }
+int zfs_fskit_probe_buf(const void *buffer, size_t length, char *pool,
+    size_t pool_len, uint64_t *guid) { abort(); }
+int zfs_fskit_root_obj(const char *pool, uint64_t *object)
+{
+	*object = root_object;
+	return (0);
+}
+int zfs_fskit_getattr(const char *pool, uint64_t object, zfs_item_attrs_t *attrs)
+{
+	zfs_fskit_remote_t fixture = {0};
+	return (zfs_fskit_remote_getattr(&fixture, object, attrs));
+}
+int zfs_fskit_lookup(const char *pool, uint64_t dir, const char *name,
+    uint64_t *object) { abort(); }
+int zfs_fskit_readdir_next(const char *pool, uint64_t dir, uint64_t cursor,
+    zfs_dirent_t *entry, zfs_item_attrs_t *attrs) { abort(); }
+int zfs_fskit_readlink(const char *pool, uint64_t object, char *target,
+    size_t capacity) { abort(); }
+int zfs_fskit_read(const char *pool, uint64_t object, off_t offset, size_t length,
+    void *buffer, size_t *actual) { abort(); }
+
+@interface FixtureOptions : NSObject
+@property (nonatomic) NSArray<NSString *> *taskOptions;
+@end
+@implementation FixtureOptions
+@end
+
+@interface FixturePacker : NSObject
+@property (nonatomic) NSMutableArray<FSFileName *> *names;
+@property (nonatomic) NSUInteger capacity;
+@property (nonatomic) FSDirectoryCookie cookie;
+@end
+@implementation FixturePacker
+- (BOOL)packEntryWithName:(FSFileName *)name itemType:(FSItemType)type
+                   itemID:(FSItemID)itemID nextCookie:(FSDirectoryCookie)cookie
+               attributes:(FSItemAttributes *)attrs
+{
+	if (_names.count == _capacity)
+		return (NO);
+	[_names addObject:name];
+	_cookie = cookie;
+	return (YES);
+}
+@end
+
+static FSItem *
+activate(ZFSVolume *volume, FSTaskOptions *options)
+{
+	__block FSItem *root = nil;
+	[volume activateWithOptions:options replyHandler:^(FSItem *item, NSError *error) {
+		assert(error == nil);
+		root = item;
+	}];
+	assert(root != nil);
+	return (root);
+}
+
+static void
+expect_error(NSError *error, int code)
+{
+	assert(error.code == code);
+	assert(code == 0 || [error.domain isEqualToString:NSPOSIXErrorDomain]);
+}
+
+static void
+test_url(FSTaskOptions *options)
+{
+	id<FSUnaryFileSystemOperations> fs = [[NSClassFromString(@"ZFSFileSystem") alloc] init];
+	assert(fs != nil);
+	unsigned before = probe_count;
+	for (NSString *invalid in @[@"zfs://example.invalid/Fixture", @"zfs://localhost/",
+	    @"zfs://localhost/Fixture%2Fchild", @"zfs://localhost:23/Fixture",
+	    @"zfs://someone@localhost/Fixture", @"zfs://localhost/Fixture?ro=1",
+	    @"zfs://localhost/Fixture%00", @"file://localhost/Fixture"]) {
+		FSGenericURLResource *resource = [[FSGenericURLResource alloc]
+		    initWithURL:[NSURL URLWithString:invalid]];
+		[fs probeResource:resource replyHandler:^(FSProbeResult *result, NSError *error) {
+			assert(error == nil && result.result == FSMatchResultNotRecognized);
+		}];
+		assert(probe_count == before);
+	}
+
+	FSGenericURLResource *resource = [[FSGenericURLResource alloc]
+	    initWithURL:[NSURL URLWithString:@"zfs://localhost/Fixture"]];
+	probe_error = ECONNREFUSED;
+	[fs probeResource:resource replyHandler:^(FSProbeResult *result, NSError *error) {
+		assert(result == nil);
+		expect_error(error, ECONNREFUSED);
+	}];
+	probe_error = 0;
+	__block NSUUID *uuid;
+	[fs probeResource:resource replyHandler:^(FSProbeResult *result, NSError *error) {
+		assert(error == nil && result.result == FSMatchResultUsable);
+		assert([result.name isEqualToString:@"Fixture"]);
+		uuid = result.containerID.uuid;
+	}];
+	[fs loadResource:resource options:options replyHandler:^(FSVolume *volume, NSError *error) {
+		assert(error == nil && [volume.volumeID.uuid isEqual:uuid]);
+		ZFSVolume *zvol = (ZFSVolume *)volume;
+		FSItem *root = activate(zvol, options);
+		[zvol openItem:root withModes:FSVolumeOpenModesWrite replyHandler:^(NSError *err) {
+			expect_error(err, EROFS);
+		}];
+	}];
+	[fs unloadResource:resource options:options replyHandler:^(NSError *error) {
+		assert(error == nil);
+	}];
+	assert(close_count == 1 && export_count == 0);
+}
+
+static void
+test_operations(FSTaskOptions *options)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture" poolGUID:fixture_guid
+	    remote:remote readOnly:NO];
+	ZFSVolume *block = [[ZFSVolume alloc] initWithPoolName:@"Block" poolGUID:43];
+	FSItem *root = activate(volume, options);
+	FSItem *foreign = activate(block, options);
+	FSItemGetAttributesRequest *get = [[FSItemGetAttributesRequest alloc] init];
+	FSItemSetAttributesRequest *set = [[FSItemSetAttributesRequest alloc] init];
+	FSFileName *name = [FSFileName nameWithString:@"sample"];
+	FSFileName *renamed = [FSFileName nameWithString:@"renamed"];
+	NSData *data = [@"ZFS" dataUsingEncoding:NSUTF8StringEncoding];
+	__block FSItem *child;
+
+	[volume getAttributes:get ofItem:root replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(error == nil && attrs.fileID == FSItemIDRootDirectory);
+	}];
+	[volume getAttributes:get ofItem:foreign replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(attrs == nil);
+		expect_error(error, ESTALE);
+	}];
+	[block createItemNamed:name type:FSItemTypeFile inDirectory:foreign attributes:set
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		expect_error(error, EROFS);
+	}];
+	[block writeContents:data toFile:foreign atOffset:0 replyHandler:^(size_t actual, NSError *error) {
+		assert(actual == 0);
+		expect_error(error, EROFS);
+	}];
+	[volume createItemNamed:[FSFileName nameWithString:@"../x"] type:FSItemTypeFile
+	    inDirectory:root attributes:set replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		expect_error(error, EINVAL);
+	}];
+	set.mode = 0640;
+	set.uid = geteuid();
+	set.gid = getegid() + 1;
+	[volume createItemNamed:name type:FSItemTypeFile inDirectory:root attributes:set
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && used == name);
+		child = item;
+	}];
+	assert(child != nil && set.consumedAttributes == (FSItemAttributeMode | FSItemAttributeUID));
+	[volume lookupItemNamed:name inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && item == child && used == name);
+	}];
+	[volume writeContents:data toFile:child atOffset:0 replyHandler:^(size_t actual, NSError *error) {
+		assert(actual == data.length && error == nil);
+	}];
+	[volume writeContents:data toFile:child atOffset:31 replyHandler:^(size_t actual, NSError *error) {
+		assert(actual == 1);
+		expect_error(error, ENOSPC);
+	}];
+	[volume writeContents:data toFile:child atOffset:-1 replyHandler:^(size_t actual, NSError *error) {
+		assert(actual == 0);
+		expect_error(error, EINVAL);
+	}];
+	[set invalidateAllProperties];
+	set.size = 2;
+	[volume setAttributes:set onItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(error == nil && attrs.size == 2);
+	}];
+	assert(set.consumedAttributes == FSItemAttributeSize);
+
+	FixturePacker *packer = [[FixturePacker alloc] init];
+	packer.names = [[NSMutableArray alloc] init];
+	packer.capacity = 1;
+	__block FSDirectoryVerifier verifier;
+	[volume enumerateDirectory:root startingAtCookie:FSDirectoryCookieInitial
+	    verifier:FSDirectoryVerifierInitial providingAttributes:nil
+	    usingPacker:(FSDirectoryEntryPacker *)packer
+	    replyHandler:^(FSDirectoryVerifier current, NSError *error) {
+		assert(error == nil);
+		verifier = current;
+	}];
+	assert(packer.names.count == 1 && [packer.names.firstObject.string isEqualToString:@"."]);
+	packer.capacity = 3;
+	[volume enumerateDirectory:root startingAtCookie:packer.cookie
+	    verifier:verifier providingAttributes:nil usingPacker:(FSDirectoryEntryPacker *)packer
+	    replyHandler:^(FSDirectoryVerifier current, NSError *error) {
+		assert(error == nil && current == verifier);
+	}];
+	assert(packer.names.count == 3 && [packer.names[1].string isEqualToString:@".."] &&
+	    [packer.names[2].string isEqualToString:@"sample"]);
+	[volume renameItem:child inDirectory:root named:name toNewName:renamed
+	    inDirectory:root overItem:nil replyHandler:^(FSFileName *used, NSError *error) {
+		assert(error == nil && used == renamed);
+	}];
+	[volume enumerateDirectory:root startingAtCookie:packer.cookie
+	    verifier:verifier providingAttributes:nil usingPacker:(FSDirectoryEntryPacker *)packer
+	    replyHandler:^(FSDirectoryVerifier current, NSError *error) {
+		assert(current != verifier && error.code == FSErrorInvalidDirectoryCookie);
+	}];
+	[volume removeItem:child named:renamed fromDirectory:root replyHandler:^(NSError *error) {
+		assert(error == nil);
+	}];
+	NSMutableData *read = [[NSMutableData alloc] initWithLength:4];
+	[volume readFromFile:child offset:0 length:4 intoBuffer:(FSMutableFileDataBuffer *)read
+	    replyHandler:^(size_t actual, NSError *error) {
+		assert(error == nil && actual == 2 && memcmp(read.bytes, "ZF", 2) == 0);
+	}];
+	[volume getAttributes:get ofItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(error == nil && attrs.linkCount == 0);
+	}];
+	[volume reclaimItem:child replyHandler:^(NSError *error) { assert(error == nil); }];
+	/* Direct calls have no kernel vnode lookup receipt. FSKit 27 defers
+	 * tryReclaimWithBlock: in this harness until teardown handles pending work. */
+	if (@available(macOS 27.0, *))
+		assert(reclaim_count == 0);
+	else
+		assert(reclaim_count == 1);
+
+	assert(volume.volumeStatistics.availableBytes == 16 * 1024);
+	sync_error = EIO;
+	[volume synchronizeWithFlags:FSSyncFlagsWait replyHandler:^(NSError *error) {
+		expect_error(error, EIO);
+	}];
+	assert([volume finishWithForce:NO] == EIO && close_count == 1);
+	sync_error = 0;
+	assert([volume finishWithForce:NO] == 0 && close_count == 2);
+	assert([volume finishWithForce:NO] == 0 && close_count == 2);
+	assert(reclaim_count == 1);
+	[volume getAttributes:get ofItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		expect_error(error, ESTALE);
+	}];
+	assert([block finishWithForce:NO] == 0 && export_count == 1);
+}
+
+static void
+test_links(FSTaskOptions *options)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture" poolGUID:fixture_guid
+	    remote:remote readOnly:NO];
+	FSItem *root = activate(volume, options);
+	FSItemSetAttributesRequest *attrs = [[FSItemSetAttributesRequest alloc] init];
+	FSFileName *name = [FSFileName nameWithString:@"symlink"];
+	FSFileName *alias = [FSFileName nameWithString:@"hardlink"];
+	FSFileName *target = [FSFileName nameWithString:@"../destination/file"];
+	__block FSItem *symlink;
+	[volume createSymbolicLinkNamed:name inDirectory:root attributes:attrs linkContents:target
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && item != nil && used == name);
+		symlink = item;
+	}];
+	[volume createLinkToItem:symlink named:alias inDirectory:root
+	    replyHandler:^(FSFileName *used, NSError *error) {
+		assert(error == nil && used == alias);
+	}];
+	[volume lookupItemNamed:alias inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && item == symlink && used == alias);
+	}];
+	[volume removeItem:symlink named:name fromDirectory:root replyHandler:^(NSError *error) {
+		assert(error == nil);
+	}];
+	[volume readSymbolicLink:symlink replyHandler:^(FSFileName *contents, NSError *error) {
+		assert(error == nil && [contents.data isEqual:target.data]);
+	}];
+	assert([volume finishWithForce:NO] == 0);
+}
+
+static void
+test_disconnect(FSTaskOptions *options)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	unsigned opened = open_count;
+	unsigned closed = close_count;
+	unsigned probed = probe_count;
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture" poolGUID:fixture_guid
+	    remote:remote readOnly:NO];
+	FSItem *root = activate(volume, options);
+	FSItemSetAttributesRequest *attrs = [[FSItemSetAttributesRequest alloc] init];
+	FSFileName *name = [FSFileName nameWithString:@"disconnect"];
+	__block FSItem *child;
+	[volume createItemNamed:name type:FSItemTypeFile inDirectory:root attributes:attrs
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && item != nil);
+		child = item;
+	}];
+	NSData *data = [@"ZFS" dataUsingEncoding:NSUTF8StringEncoding];
+	[volume writeContents:data toFile:child atOffset:0 replyHandler:^(size_t actual, NSError *error) {
+		assert(actual == data.length && error == nil);
+	}];
+
+	remote->drop_on_sync = true;
+	[volume synchronizeWithFlags:FSSyncFlagsWait replyHandler:^(NSError *error) {
+		expect_error(error, ECONNRESET);
+	}];
+	assert([volume finishWithForce:NO] == ESTALE && close_count == closed);
+	[volume synchronizeWithFlags:FSSyncFlagsWait replyHandler:^(NSError *error) {
+		expect_error(error, ESTALE);
+	}];
+	NSMutableData *read = [[NSMutableData alloc] initWithLength:data.length];
+	[volume readFromFile:child offset:0 length:read.length intoBuffer:(FSMutableFileDataBuffer *)read
+	    replyHandler:^(size_t actual, NSError *error) {
+		assert(actual == 0);
+		expect_error(error, ESTALE);
+	}];
+	[volume writeContents:data toFile:child atOffset:0 replyHandler:^(size_t actual, NSError *error) {
+		assert(actual == 0);
+		expect_error(error, ESTALE);
+	}];
+	assert(open_count == opened && probe_count == probed);
+
+	[volume deactivateWithOptions:FSDeactivateOptionsForce replyHandler:^(NSError *error) {
+		assert(error == nil);
+	}];
+	assert(close_count == closed + 1);
+	unsigned reads = remote_read_count;
+	unsigned writes = remote_write_count;
+	unsigned syncs = remote_sync_count;
+	[volume readFromFile:child offset:0 length:read.length intoBuffer:(FSMutableFileDataBuffer *)read
+	    replyHandler:^(size_t actual, NSError *error) {
+		assert(actual == 0);
+		expect_error(error, ESTALE);
+	}];
+	[volume writeContents:data toFile:child atOffset:0 replyHandler:^(size_t actual, NSError *error) {
+		assert(actual == 0);
+		expect_error(error, ENODEV);
+	}];
+	[volume synchronizeWithFlags:FSSyncFlagsWait replyHandler:^(NSError *error) {
+		expect_error(error, ENODEV);
+	}];
+	[volume deactivateWithOptions:FSDeactivateOptionsForce replyHandler:^(NSError *error) {
+		assert(error == nil);
+	}];
+	assert(close_count == closed + 1 && open_count == opened && probe_count == probed);
+	assert(remote_read_count == reads && remote_write_count == writes && remote_sync_count == syncs);
+}
+
+int
+main(void)
+{
+	@autoreleasepool {
+		FixtureOptions *options = [[FixtureOptions alloc] init];
+		options.taskOptions = @[@"-o", @"ro,nosuid"];
+		assert(ZFSReadOnlyMountRequested((FSTaskOptions *)options));
+		options.taskOptions = @[@"--rdonly", @"-o", @"rw"];
+		test_url((FSTaskOptions *)options);
+		options.taskOptions = @[];
+		test_operations((FSTaskOptions *)options);
+		test_links((FSTaskOptions *)options);
+		test_disconnect((FSTaskOptions *)options);
+		puts("FSKit frontend callbacks passed");
+	}
+	return (0);
+}

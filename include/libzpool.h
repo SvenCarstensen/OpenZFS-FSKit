@@ -40,6 +40,22 @@ extern char *vn_dumpdir;
 _LIBZPOOL_H void kernel_init(int mode);
 _LIBZPOOL_H void kernel_fini(void);
 
+#ifdef FSKIT
+/*
+ * Supply descriptors for libzpool file I/O in an isolated userspace engine.
+ * The callback returns an errno or transfers ownership of a descriptor.
+ * Set before kernel_init() and clear only after kernel_fini().
+ */
+typedef int libzpool_file_open_t(const char *, int, int *);
+_LIBZPOOL_H void kernel_set_file_open_hook(libzpool_file_open_t *);
+
+struct objset;
+struct dmu_tx;
+typedef void libzpool_zpl_create_t(struct objset *, nvlist_t *, struct dmu_tx *);
+_LIBZPOOL_H void kernel_set_zpl_create_hook(libzpool_zpl_create_t *);
+void libzpool_create_zpl(struct objset *, nvlist_t *, struct dmu_tx *);
+#endif
+
 struct spa;
 _LIBZPOOL_H void show_pool_stats(struct spa *);
 _LIBZPOOL_H int handle_tunable_option(const char *, boolean_t);

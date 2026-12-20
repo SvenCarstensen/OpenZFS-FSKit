@@ -127,7 +127,7 @@ compress_pre:
 #ifndef __APPLE__
 	ldr	q4, [x8, :lo12:.LCPI1_0]
 #else
-	ldr	q4, [x8, :lo12:.LCPI1_0@PAGEOFF]
+	ldr	q4, [x8, .LCPI1_0@PAGEOFF]
 #endif
 	add	x8, x2, #32
 	ldr	q5, [x1, #16]
@@ -701,7 +701,7 @@ zfs_blake3_hash_many_sse2:
 #ifndef __APPLE__
 	ldr	q0, [x8, :lo12:.LCPI3_0]
 #else
-	ldr	q0, [x8, :lo12:.LCPI3_0@PAGEOFF]
+	ldr	q0, [x8, .LCPI3_0@PAGEOFF]
 #endif
 	dup	v1.4s, w9
 	mov	w9, #58983

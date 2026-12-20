@@ -1,203 +1,337 @@
 /*
  * Copyright (c) 2025 Jorgen Lundman <lundman@lundman.net>
- *
- * ZFSVolume.m — FSVolumeOperations implementation for OpenZFS.
- *
- * Each ZFSVolume wraps one ZFS pool.  VFS operations are forwarded to the
- * embedded ZFS engine via the zfs_fskit.h C helpers that call libzpool/DMU.
- *
- * Item identity: ZFSItem subclasses FSItem and carries the ZFS DMU object
- * number in its objID property.  FSKit is opaque about FSItem internals;
- * we rely entirely on object-pointer identity when FSKit passes items back.
- *
- * Read-only PoC: all mutating operations (create, rename, remove, setAttr,
- * write) return EROFS.
  */
 
 #import "ZFSVolume.h"
-#import <FSKit/FSKit.h>
+#include <errno.h>
+#include <limits.h>
+#include <string.h>
 #include <sys/stat.h>
-#include "zfs_fskit.h"
+#include <unistd.h>
+#include "fskit_client.h"
 
-/* ------------------------------------------------------------------ */
-#pragma mark - ZFSItem
-
-@implementation ZFSItem
-
-+ (instancetype)itemWithObjID:(uint64_t)objID
-{
-	ZFSItem *item = [[ZFSItem alloc] init];
-	item.objID = objID;
-	item.parentObjID = 0;
-	return (item);
-}
-
-+ (instancetype)itemWithObjID:(uint64_t)objID parentObjID:(uint64_t)parentObjID
-{
-	ZFSItem *item = [[ZFSItem alloc] init];
-	item.objID = objID;
-	item.parentObjID = parentObjID;
-	return (item);
-}
-
+@interface ZFSItem : FSItem
+@property (nonatomic) uint64_t object;
+@property (nonatomic) uint64_t parent;
+@property (nonatomic) FSDirectoryVerifier verifier;
 @end
 
-/* ------------------------------------------------------------------ */
-#pragma mark - ZFSVolume helpers
+@implementation ZFSItem
+@end
 
-/* Fill an FSItemAttributes object from a zfs_item_attrs_t C struct. */
-static void
-fill_fsitem_attrs(FSItemAttributes *dst, const zfs_item_attrs_t *src)
+NSUUID *
+ZFSPoolUUID(uint64_t poolGUID)
 {
-	uint32_t mode = src->mode;
-
-	if (S_ISDIR(mode))
-		dst.type = FSItemTypeDirectory;
-	else if (S_ISLNK(mode))
-		dst.type = FSItemTypeSymlink;
-	else if (S_ISBLK(mode))
-		dst.type = FSItemTypeBlockDevice;
-	else if (S_ISCHR(mode))
-		dst.type = FSItemTypeCharDevice;
-	else if (S_ISFIFO(mode))
-		dst.type = FSItemTypeFIFO;
-	else if (S_ISSOCK(mode))
-		dst.type = FSItemTypeSocket;
-	else
-		dst.type = FSItemTypeFile;
-
-	dst.mode      = mode & 07777;
-	dst.uid       = src->uid;
-	dst.gid       = src->gid;
-	dst.size      = src->size;
-	dst.allocSize = (src->size + 511) & ~(uint64_t)511;
-	dst.flags     = src->flags;
-	dst.linkCount = src->nlink ? (uint32_t)src->nlink : 1;
-	dst.fileID    = (FSItemID)src->obj_id;
-	dst.accessTime = src->atime;
-	dst.modifyTime = src->mtime;
-	dst.changeTime = src->ctime;
-	dst.birthTime  = src->btime;
+	uuid_t uuid = {0};
+	memcpy(uuid, &poolGUID, sizeof (poolGUID));
+	return ([[NSUUID alloc] initWithUUIDBytes:uuid]);
 }
 
-/* Extract the ZFS obj_id from any FSItem we previously handed to FSKit. */
-static uint64_t
-obj_id_of_item(FSItem *item)
+BOOL
+ZFSReadOnlyMountRequested(FSTaskOptions *options)
 {
-	if ([item isKindOfClass:[ZFSItem class]])
-		return (((ZFSItem *)item).objID);
-	/* Unexpected — fall back to root object as a safety net. */
+	for (NSString *argument in options.taskOptions) {
+		if ([argument isEqualToString:@"--rdonly"] ||
+		    [argument isEqualToString:@"-r"])
+			return (YES);
+		NSString *flags = [argument hasPrefix:@"-o"] ?
+		    [argument substringFromIndex:2] : argument;
+		if ([[flags componentsSeparatedByString:@","] containsObject:@"ro"])
+			return (YES);
+	}
+	return (NO);
+}
+
+static NSError *
+posix_error(int rc)
+{
+	return (rc == 0 ? nil : fs_errorForPOSIXError(rc));
+}
+
+/* FSFileName can contain native filename bytes that aren't UTF-8. */
+static int
+copy_component(FSFileName *name, char dst[NAME_MAX + 1], BOOL lookup)
+{
+	NSData *data = name.data;
+	const void *bytes = data.bytes;
+	size_t length = data.length;
+	if (length > NAME_MAX)
+		return (ENAMETOOLONG);
+	if (length == 0 || memchr(bytes, '\0', length) ||
+	    memchr(bytes, '/', length))
+		return (EINVAL);
+	memcpy(dst, bytes, length);
+	dst[length] = '\0';
+	if (!lookup && (strcmp(dst, ".") == 0 || strcmp(dst, "..") == 0))
+		return (EINVAL);
 	return (0);
 }
 
-/* ------------------------------------------------------------------ */
-#pragma mark - ZFSVolume
+static FSItemAttribute
+creation_ownership(FSItemSetAttributesRequest *attrs)
+{
+	FSItemAttribute consumed = 0;
+	if ([attrs isValid:FSItemAttributeUID] && attrs.uid == geteuid())
+		consumed |= FSItemAttributeUID;
+	if ([attrs isValid:FSItemAttributeGID] && attrs.gid == getegid())
+		consumed |= FSItemAttributeGID;
+	return (consumed);
+}
 
-@interface ZFSVolume () <FSVolumeReadWriteOperations>
-@end
+static FSItemType
+item_type(uint32_t mode)
+{
+	switch (mode & S_IFMT) {
+	case S_IFREG: return (FSItemTypeFile);
+	case S_IFDIR: return (FSItemTypeDirectory);
+	case S_IFLNK: return (FSItemTypeSymlink);
+	case S_IFBLK: return (FSItemTypeBlockDevice);
+	case S_IFCHR: return (FSItemTypeCharDevice);
+	case S_IFIFO: return (FSItemTypeFIFO);
+	case S_IFSOCK: return (FSItemTypeSocket);
+	default: return (FSItemTypeUnknown);
+	}
+}
+
+/* The first cookies belong to FSKit and the synthetic dot entries. */
+static const FSDirectoryCookie after_dot = 1;
+static const FSDirectoryCookie after_dotdot = 2;
 
 @implementation ZFSVolume {
-	NSString	*_poolName;
-	uint64_t	 _rootObj;	/* ZFS DMU object number of root dir */
+	NSString *_poolName;
+	zfs_fskit_remote_t *_remote;
+	BOOL _readOnly;
+	BOOL _finished;
+	uint64_t _root;
+	FSDirectoryVerifier _lastVerifier;
+	NSMutableDictionary<NSNumber *, ZFSItem *> *_items;
+	NSMutableSet<NSNumber *> *_pendingReclaims;
 }
 
 - (instancetype)initWithPoolName:(NSString *)poolName poolGUID:(uint64_t)poolGUID
 {
-	/*
-	 * Build the volume identifier from the pool GUID — exactly the same
-	 * UUID construction used for the FSContainerIdentifier in probeResource:.
-	 *
-	 * FSKit requires: for FSUnaryFileSystem, the container identifier must
-	 * equal the volume identifier (FSContainer.h, volumeIdentifier property
-	 * comment).  A mismatch causes loadResource reply to fail with EAGAIN
-	 * "unexpected container state".
-	 */
-	uuid_t uuid;
-	memset(uuid, 0, sizeof (uuid));
-	memcpy(uuid, &poolGUID, sizeof (poolGUID));
+	return ([self initWithPoolName:poolName poolGUID:poolGUID remote:NULL
+	    readOnly:YES]);
+}
 
-	NSUUID *nsuuid = [[NSUUID alloc] initWithUUIDBytes:uuid];
-	FSVolumeIdentifier *vid =
-	    [[FSVolumeIdentifier alloc] initWithUUID:nsuuid];
-	FSFileName *fname = [FSFileName nameWithString:poolName];
-
-	self = [super initWithVolumeID:vid volumeName:fname];
+- (instancetype)initWithPoolName:(NSString *)poolName
+                        poolGUID:(uint64_t)poolGUID
+                          remote:(zfs_fskit_remote_t *)remote
+                        readOnly:(BOOL)readOnly
+{
+	FSVolumeIdentifier *vid = [[FSVolumeIdentifier alloc]
+	    initWithUUID:ZFSPoolUUID(poolGUID)];
+	self = [super initWithVolumeID:vid
+	    volumeName:[FSFileName nameWithString:poolName]];
 	if (self) {
 		_poolName = [poolName copy];
-		_rootObj  = 0; /* resolved in activate */
+		_remote = remote;
+		_readOnly = remote == NULL || readOnly;
+		_items = [[NSMutableDictionary alloc] init];
+		_pendingReclaims = [[NSMutableSet alloc] init];
+	} else if (remote != NULL) {
+		zfs_fskit_remote_close(remote);
 	}
 	return (self);
 }
 
-/* ------------------------------------------------------------------ */
-#pragma mark - FSVolumeOperations — lifecycle
+- (void)dealloc
+{
+	if (_remote != NULL)
+		zfs_fskit_remote_close(_remote);
+}
+
+/* Handle access and backing operations run under the volume lock. */
+- (ZFSItem *)itemForObject:(uint64_t)object parent:(uint64_t)parent
+{
+	ZFSItem *item = _items[@(object)];
+	if (item == nil) {
+		item = [[ZFSItem alloc] init];
+		item.object = object;
+		item.parent = parent;
+		item.verifier = ++_lastVerifier;
+		_items[@(object)] = item;
+	}
+	return (item);
+}
+
+- (ZFSItem *)liveItem:(FSItem *)item
+{
+	if (![item isKindOfClass:[ZFSItem class]])
+		return (nil);
+	ZFSItem *zitem = (ZFSItem *)item;
+	return (_items[@(zitem.object)] == zitem ? zitem : nil);
+}
+
+- (FSItemID)fileID:(uint64_t)object
+{
+	return (object == _root ? FSItemIDRootDirectory : (FSItemID)object);
+}
+
+- (FSItemAttributes *)attributesFor:(const zfs_item_attrs_t *)raw
+                            parent:(uint64_t)parent
+{
+	FSItemAttributes *attrs = [[FSItemAttributes alloc] init];
+	attrs.type = item_type(raw->mode);
+	attrs.mode = raw->mode & ALLPERMS;
+	attrs.uid = raw->uid;
+	attrs.gid = raw->gid;
+	attrs.size = raw->size;
+	attrs.allocSize = raw->size <= UINT64_MAX - 511 ?
+	    (raw->size + 511) & ~(uint64_t)511 : raw->size;
+	attrs.flags = raw->flags;
+	attrs.linkCount = raw->nlink;
+	attrs.fileID = [self fileID:raw->obj_id];
+	if (raw->obj_id == _root)
+		attrs.parentID = FSItemIDParentOfRoot;
+	else if (S_ISDIR(raw->mode) && raw->parent_id != 0)
+		attrs.parentID = [self fileID:raw->parent_id];
+	else if (parent != 0)
+		attrs.parentID = [self fileID:parent];
+	attrs.accessTime = raw->atime;
+	attrs.modifyTime = raw->mtime;
+	attrs.changeTime = raw->ctime;
+	attrs.birthTime = raw->btime;
+	return (attrs);
+}
+
+- (int)statObject:(uint64_t)object into:(zfs_item_attrs_t *)attrs
+{
+	return (_remote != NULL ? zfs_fskit_remote_getattr(_remote, object,
+	    attrs) : zfs_fskit_getattr(_poolName.UTF8String, object, attrs));
+}
+
+- (int)mutationError
+{
+	if (_finished)
+		return (ENODEV);
+	return (_readOnly ? EROFS : 0);
+}
+
+- (int)reclaimObject:(NSNumber *)object
+{
+	if (_remote == NULL)
+		return (0);
+	int rc = zfs_fskit_remote_reclaim(_remote, object.unsignedLongLongValue);
+	if (rc == 0 || rc == ENOENT) {
+		[_pendingReclaims removeObject:object];
+		return (0);
+	}
+	return (rc);
+}
+
+- (int)finishWithForce:(BOOL)force
+{
+	@synchronized (self) {
+		if (_finished)
+			return (0);
+		if (_remote != NULL) {
+			int rc = 0;
+			for (NSNumber *object in _pendingReclaims.allObjects) {
+				int reclaimError = [self reclaimObject:object];
+				if (rc == 0)
+					rc = reclaimError;
+			}
+			if (!_readOnly) {
+				int syncError = zfs_fskit_remote_sync(_remote);
+				if (rc == 0)
+					rc = syncError;
+			}
+			if (rc != 0 && !force)
+				return (rc);
+			zfs_fskit_remote_close(_remote);
+			_remote = NULL;
+		} else {
+			zfs_fskit_pool_export(_poolName.UTF8String);
+		}
+		[_items removeAllObjects];
+		[_pendingReclaims removeAllObjects];
+		_finished = YES;
+		return (0);
+	}
+}
+
+#pragma mark - Volume lifecycle
 
 - (void)activateWithOptions:(FSTaskOptions *)options
-               replyHandler:(void (^)(FSItem * _Nullable rootItem,
-                                      NSError * _Nullable err))reply
+               replyHandler:(void (^)(FSItem *, NSError *))reply
 {
-	NSLog(@"ZFSVolume(%@): activateWithOptions", _poolName);
-
-	uint64_t root_obj = 0;
-	int rc = zfs_fskit_root_obj(_poolName.UTF8String, &root_obj);
-	if (rc != 0) {
-		NSLog(@"ZFSVolume(%@): root_obj lookup failed: %d", _poolName, rc);
-		reply(nil, fs_errorForPOSIXError(rc));
-		return;
+	@synchronized (self) {
+		if (_finished) {
+			reply(nil, posix_error(ENODEV));
+			return;
+		}
+		_readOnly |= ZFSReadOnlyMountRequested(options);
+		uint64_t root = 0;
+		int rc = _remote != NULL ? zfs_fskit_remote_root_obj(_remote, &root) :
+		    zfs_fskit_root_obj(_poolName.UTF8String, &root);
+		if (rc == 0 && root == 0)
+			rc = EIO;
+		if (rc != 0) {
+			reply(nil, posix_error(rc));
+			return;
+		}
+		_root = root;
+		reply([self itemForObject:root parent:0], nil);
 	}
-	_rootObj = root_obj;
-
-	ZFSItem *rootItem = [ZFSItem itemWithObjID:root_obj];
-	reply(rootItem, nil);
 }
 
 - (void)deactivateWithOptions:(FSDeactivateOptions)options
-                 replyHandler:(void (^)(NSError * _Nullable err))reply
+                 replyHandler:(void (^)(NSError *))reply
 {
-	NSLog(@"ZFSVolume(%@): deactivate", _poolName);
-	zfs_fskit_pool_export(_poolName.UTF8String);
-	reply(nil);
+	BOOL force = (options & FSDeactivateOptionsForce) != 0;
+	reply(posix_error([self finishWithForce:force]));
 }
 
 - (void)mountWithOptions:(FSTaskOptions *)options
-            replyHandler:(void (^)(NSError * _Nullable error))reply
+            replyHandler:(void (^)(NSError *))reply
 {
-	NSLog(@"ZFSVolume(%@): mountWithOptions", _poolName);
-	reply(nil);
+	@synchronized (self) {
+		_readOnly |= ZFSReadOnlyMountRequested(options);
+		reply(posix_error(_finished ? ENODEV : 0));
+	}
 }
 
 - (void)unmountWithReplyHandler:(void (^)(void))reply
 {
-	NSLog(@"ZFSVolume(%@): unmount", _poolName);
+	/* Deactivation flushes and can report errors to FSKit. */
 	reply();
 }
 
-- (void)synchronizeWithFlags:(FSSyncFlags)flags
-                replyHandler:(void (^)(NSError * _Nullable error))reply
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260400
+- (FSMountOptions)requestedMountOptions API_AVAILABLE(macos(26.4))
 {
-	reply(nil);
+	@synchronized (self) {
+		return (_readOnly ? FSMountOptionsReadOnly : 0);
+	}
 }
 
-/* ------------------------------------------------------------------ */
-#pragma mark - FSVolumePathConfOperations (properties, part of FSVolumeOperations)
+#endif
 
-- (NSInteger)maximumLinkCount       { return (32767); }
-- (NSInteger)maximumNameLength      { return (255); }
-- (BOOL)restrictsOwnershipChanges   { return (YES); }
-- (BOOL)truncatesLongNames          { return (NO); }
+- (void)synchronizeWithFlags:(FSSyncFlags)flags
+                replyHandler:(void (^)(NSError *))reply
+{
+	@synchronized (self) {
+		int rc = _finished ? ENODEV : 0;
+		if (rc == 0 && !_readOnly)
+			rc = zfs_fskit_remote_sync(_remote);
+		reply(posix_error(rc));
+	}
+}
 
-/* ------------------------------------------------------------------ */
-#pragma mark - FSVolumeOperations — capabilities / statistics
+- (NSInteger)maximumLinkCount { return (32767); }
+- (NSInteger)maximumNameLength { return (NAME_MAX); }
+- (BOOL)restrictsOwnershipChanges { return (YES); }
+- (BOOL)truncatesLongNames { return (NO); }
 
 - (FSVolumeSupportedCapabilities *)supportedVolumeCapabilities
 {
-	FSVolumeSupportedCapabilities *caps =
-	    [[FSVolumeSupportedCapabilities alloc] init];
-	caps.supportsSymbolicLinks       = YES;
-	caps.supportsHardLinks           = YES;
-	caps.supportsSparseFiles         = YES;
-	caps.supports2TBFiles            = YES;
-	caps.supports64BitObjectIDs      = YES;
+	FSVolumeSupportedCapabilities *caps = [[FSVolumeSupportedCapabilities alloc] init];
+	caps.supportsSymbolicLinks = YES;
+	caps.supportsHardLinks = YES;
+	caps.supportsSparseFiles = YES;
+	caps.supports2TBFiles = YES;
+	caps.supports64BitObjectIDs = YES;
 	caps.supportsPersistentObjectIDs = YES;
 	caps.caseFormat = FSVolumeCaseFormatSensitive;
 	return (caps);
@@ -205,274 +339,446 @@ obj_id_of_item(FSItem *item)
 
 - (FSStatFSResult *)volumeStatistics
 {
-	FSStatFSResult *st =
-	    [[FSStatFSResult alloc] initWithFileSystemTypeName:@"zfs"];
-	st.blockSize  = 4096;
-	st.totalBlocks = 0;
-	st.freeBlocks  = 0;
+	FSStatFSResult *st = [[FSStatFSResult alloc] initWithFileSystemTypeName:@"zfs"];
+	st.blockSize = 4096;
+	@synchronized (self) {
+		uint64_t avail, used, availObjs, usedObjs;
+		if (_remote != NULL && zfs_fskit_remote_statfs(_remote, &avail,
+		    &used, &availObjs, &usedObjs) == 0) {
+			st.usedBytes = used;
+			st.availableBytes = avail;
+			st.freeBytes = avail;
+			st.totalBytes = avail + MIN(used, UINT64_MAX - avail);
+			st.freeFiles = availObjs;
+			st.totalFiles = availObjs + MIN(usedObjs, UINT64_MAX - availObjs);
+		}
+	}
 	return (st);
 }
 
-/* ------------------------------------------------------------------ */
-#pragma mark - FSVolumeOperations — attribute get / set
+#pragma mark - Attributes and lookup
 
 - (void)getAttributes:(FSItemGetAttributesRequest *)request
                ofItem:(FSItem *)item
-         replyHandler:(void (^)(FSItemAttributes * _Nullable attrs,
-                                NSError * _Nullable err))reply
+         replyHandler:(void (^)(FSItemAttributes *, NSError *))reply
 {
-	uint64_t obj = obj_id_of_item(item);
-	if (obj == 0)
-		obj = _rootObj;
-
-	zfs_item_attrs_t raw = {};
-	int rc = zfs_fskit_getattr(_poolName.UTF8String, obj, &raw);
-	if (rc != 0) {
-		reply(nil, fs_errorForPOSIXError(rc));
-		return;
+	@synchronized (self) {
+		ZFSItem *zitem = [self liveItem:item];
+		zfs_item_attrs_t raw = {0};
+		int rc = zitem != nil ? [self statObject:zitem.object into:&raw] : ESTALE;
+		reply(rc == 0 ? [self attributesFor:&raw parent:zitem.parent] : nil,
+		    posix_error(rc));
 	}
-
-	FSItemAttributes *attrs = [[FSItemAttributes alloc] init];
-	fill_fsitem_attrs(attrs, &raw);
-
-	/* Set parentID from the item's stored parent obj, if known. */
-	if ([item isKindOfClass:[ZFSItem class]]) {
-		uint64_t parentObj = ((ZFSItem *)item).parentObjID;
-		if (parentObj != 0)
-			attrs.parentID = (FSItemID)parentObj;
-	}
-
-	reply(attrs, nil);
 }
 
 - (void)setAttributes:(FSItemSetAttributesRequest *)newAttributes
                onItem:(FSItem *)item
-         replyHandler:(void (^)(FSItemAttributes * _Nullable attrs,
-                                NSError * _Nullable err))reply
+         replyHandler:(void (^)(FSItemAttributes *, NSError *))reply
 {
-	/* Read-only PoC */
-	reply(nil, fs_errorForPOSIXError(EROFS));
+	@synchronized (self) {
+		newAttributes.consumedAttributes = 0;
+		int rc = [self mutationError];
+		ZFSItem *zitem = [self liveItem:item];
+		if (rc == 0 && zitem == nil)
+			rc = ESTALE;
+		zfs_item_attrs_t raw = {0};
+		if (rc == 0)
+			rc = [self statObject:zitem.object into:&raw];
+		if (rc == 0 && S_ISREG(raw.mode) &&
+		    [newAttributes isValid:FSItemAttributeSize]) {
+			rc = zfs_fskit_remote_truncate(_remote, zitem.object,
+			    newAttributes.size);
+			if (rc == 0) {
+				newAttributes.consumedAttributes = FSItemAttributeSize;
+				rc = [self statObject:zitem.object into:&raw];
+			}
+		}
+		reply(rc == 0 ? [self attributesFor:&raw parent:zitem.parent] : nil,
+		    posix_error(rc));
+	}
 }
-
-/* ------------------------------------------------------------------ */
-#pragma mark - FSVolumeOperations — namespace
 
 - (void)lookupItemNamed:(FSFileName *)name
             inDirectory:(FSItem *)directory
-           replyHandler:(void (^)(FSItem * _Nullable theItem,
-                                  FSFileName * _Nullable itemName,
-                                  NSError * _Nullable error))reply
+           replyHandler:(void (^)(FSItem *, FSFileName *, NSError *))reply
 {
-	uint64_t dir_obj = obj_id_of_item(directory);
-	if (dir_obj == 0)
-		dir_obj = _rootObj;
-
-	uint64_t child_obj = 0;
-	const char *cname = name.string.UTF8String;
-	if (cname == NULL) {
-		reply(nil, nil, fs_errorForPOSIXError(EINVAL));
-		return;
+	@synchronized (self) {
+		ZFSItem *dir = [self liveItem:directory];
+		char component[NAME_MAX + 1];
+		int rc = dir != nil ? copy_component(name, component, YES) : ESTALE;
+		ZFSItem *item = nil;
+		if (rc == 0 && strcmp(component, ".") == 0)
+			item = dir;
+		BOOL parent = rc == 0 && strcmp(component, "..") == 0;
+		if (parent)
+			item = dir.object == _root ? dir : _items[@(dir.parent)];
+		if (rc == 0 && item == nil) {
+			uint64_t child = 0;
+			rc = _remote != NULL ? zfs_fskit_remote_lookup(_remote,
+			    dir.object, component, &child) : zfs_fskit_lookup(
+			    _poolName.UTF8String, dir.object, component, &child);
+			if (rc == 0 && child != 0)
+				item = [self itemForObject:child parent:parent ? 0 : dir.object];
+		}
+		if (rc == 0 && item == nil)
+			rc = ESTALE;
+		reply(item, rc == 0 ? name : nil, posix_error(rc));
 	}
+}
 
-	int rc = zfs_fskit_lookup(_poolName.UTF8String, dir_obj, cname,
-	    &child_obj);
-	if (rc != 0) {
-		reply(nil, nil, fs_errorForPOSIXError(rc));
-		return;
+- (void)reclaimItem:(FSItem *)item replyHandler:(void (^)(NSError *))reply
+{
+	@synchronized (self) {
+		ZFSItem *zitem = [self liveItem:item];
+		if (zitem == nil || zitem.object == _root) {
+			reply(nil);
+			return;
+		}
+		__block int rc = 0;
+		void (^reclaim)(void) = ^{
+			NSNumber *object = @(zitem.object);
+			rc = [self reclaimObject:object];
+			[self->_items removeObjectForKey:object];
+		};
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+		if (@available(macOS 27.0, *))
+			(void) [zitem tryReclaimWithBlock:reclaim];
+		else
+#endif
+			reclaim();
+		reply(posix_error(rc));
 	}
-
-	ZFSItem *child = [ZFSItem itemWithObjID:child_obj parentObjID:dir_obj];
-	reply(child, name, nil);
 }
 
-- (void)reclaimItem:(FSItem *)item
-       replyHandler:(void (^)(NSError * _Nullable err))reply
+#pragma mark - Open and I/O
+
+- (void)openItem:(FSItem *)item withModes:(FSVolumeOpenModes)modes
+    replyHandler:(void (^)(NSError *))reply
 {
-	reply(nil);
+	@synchronized (self) {
+		int rc = (modes & FSVolumeOpenModesWrite) ? [self mutationError] : 0;
+		if (rc == 0 && [self liveItem:item] == nil)
+			rc = ESTALE;
+		reply(posix_error(rc));
+	}
 }
 
-- (void)readSymbolicLink:(FSItem *)item
-            replyHandler:(void (^)(FSFileName * _Nullable contents,
-                                   NSError * _Nullable error))reply
+- (void)closeItem:(FSItem *)item keepingModes:(FSVolumeOpenModes)modes
+     replyHandler:(void (^)(NSError *))reply
 {
-	/* TODO: implement with DMU_OT_PLAIN_FILE_CONTENTS read */
-	reply(nil, fs_errorForPOSIXError(ENOTSUP));
+	@synchronized (self) {
+		reply(posix_error([self liveItem:item] == nil ? ESTALE : 0));
+	}
 }
 
-/* ------------------------------------------------------------------ */
-#pragma mark - FSVolumeReadWriteOperations
-
-- (void)readFromFile:(FSItem *)item
-              offset:(off_t)offset
-              length:(size_t)length
+- (void)readFromFile:(FSItem *)item offset:(off_t)offset length:(size_t)length
           intoBuffer:(FSMutableFileDataBuffer *)buffer
-        replyHandler:(void (^)(size_t actuallyRead,
-                               NSError * _Nullable error))reply
+        replyHandler:(void (^)(size_t, NSError *))reply
 {
-	uint64_t obj = obj_id_of_item(item);
-	if (obj == 0)
-		obj = _rootObj;
-
-	size_t toRead = MIN(length, buffer.length);
-	void *dst = [buffer mutableBytes];
-	size_t actuallyRead = 0;
-
-	int rc = zfs_fskit_read(_poolName.UTF8String, obj,
-	    offset, toRead, dst, &actuallyRead);
-	if (rc != 0) {
-		reply(0, fs_errorForPOSIXError(rc));
-		return;
+	@synchronized (self) {
+		ZFSItem *zitem = [self liveItem:item];
+		size_t actual = 0;
+		int rc = zitem != nil ? 0 : ESTALE;
+		if (rc == 0 && offset < 0)
+			rc = EINVAL;
+		size_t count = MIN(length, buffer.length);
+		if (rc == 0 && count != 0) {
+			void *dst = buffer.mutableBytes;
+			rc = _remote != NULL ? zfs_fskit_remote_read(_remote,
+			    zitem.object, offset, count, dst, &actual) : zfs_fskit_read(
+			    _poolName.UTF8String, zitem.object, offset, count, dst, &actual);
+		}
+		reply(actual, posix_error(rc));
 	}
-	reply(actuallyRead, nil);
 }
 
-- (void)writeContents:(NSData *)contents
-               toFile:(FSItem *)item
+- (void)writeContents:(NSData *)contents toFile:(FSItem *)item
              atOffset:(off_t)offset
-         replyHandler:(void (^)(size_t actuallyWritten,
-                                NSError * _Nullable error))reply
+         replyHandler:(void (^)(size_t, NSError *))reply
 {
-	reply(0, fs_errorForPOSIXError(EROFS));
+	@synchronized (self) {
+		int rc = [self mutationError];
+		ZFSItem *zitem = [self liveItem:item];
+		if (rc == 0 && zitem == nil)
+			rc = ESTALE;
+		if (rc == 0 && offset < 0)
+			rc = EINVAL;
+		if (rc == 0 && contents.length > (uint64_t)INT64_MAX - offset)
+			rc = EFBIG;
+		size_t actual = 0;
+		if (rc == 0 && contents.length != 0)
+			rc = zfs_fskit_remote_write(_remote, zitem.object, offset,
+			    contents.length, contents.bytes, &actual);
+		reply(actual, posix_error(rc));
+	}
 }
 
-/* ------------------------------------------------------------------ */
-#pragma mark - FSVolumeOperations — directory enumeration
+#pragma mark - Directory enumeration
 
 - (void)enumerateDirectory:(FSItem *)directory
           startingAtCookie:(FSDirectoryCookie)cookie
                   verifier:(FSDirectoryVerifier)verifier
-       providingAttributes:(FSItemGetAttributesRequest * _Nullable)attributes
+       providingAttributes:(FSItemGetAttributesRequest *)attributes
                usingPacker:(FSDirectoryEntryPacker *)packer
-              replyHandler:(void (^)(FSDirectoryVerifier currentVerifier,
-                                      NSError * _Nullable err))reply
+              replyHandler:(void (^)(FSDirectoryVerifier, NSError *))reply
 {
-	uint64_t dir_obj = obj_id_of_item(directory);
-	if (dir_obj == 0)
-		dir_obj = _rootObj;
-
-	NSLog(@"ZFSVolume(%@): enumerateDirectory obj=%llu cookie=%llu",
-	    _poolName, (unsigned long long)dir_obj,
-	    (unsigned long long)cookie);
-
-	/*
-	 * FSKit docs: when attributes == nil, pack at least "." and "..".
-	 * When attributes != nil, skip "." and "..".
-	 */
-	if (attributes == nil) {
-		/* Pack the mandatory dot entries. */
-		[packer packEntryWithName:[FSFileName nameWithCString:"."]
-		                 itemType:FSItemTypeDirectory
-		                   itemID:(FSItemID)dir_obj
-		               nextCookie:FSDirectoryCookieInitial
-		               attributes:nil];
-		[packer packEntryWithName:[FSFileName nameWithCString:".."]
-		                 itemType:FSItemTypeDirectory
-		                   itemID:FSItemIDParentOfRoot
-		               nextCookie:FSDirectoryCookieInitial
-		               attributes:nil];
-	}
-
-	uint64_t cur_cookie = cookie;
-
-	for (;;) {
-		zfs_dirent_t   ent  = {};
-		zfs_item_attrs_t raw = {};
-
-		int rc = zfs_fskit_readdir_next(_poolName.UTF8String,
-		    dir_obj, cur_cookie, &ent,
-		    attributes ? &raw : NULL);
-
-		if (rc != 0) {
-			/* ENOENT = end of directory, not an error. */
-			if (rc == ENOENT)
-				rc = 0;
-			reply(FSDirectoryVerifierInitial,
-			    rc ? fs_errorForPOSIXError(rc) : nil);
+	@synchronized (self) {
+		ZFSItem *dir = [self liveItem:directory];
+		if (dir == nil) {
+			reply(FSDirectoryVerifierInitial, posix_error(ESTALE));
 			return;
 		}
-
-		FSItemType ftype = FSItemTypeUnknown;
-		FSItemAttributes *fAttrs = nil;
-
-		if (attributes != nil) {
-			fAttrs = [[FSItemAttributes alloc] init];
-			fill_fsitem_attrs(fAttrs, &raw);
-			ftype = fAttrs.type;
-		} else {
-			ftype = ent.is_dir ?
-			    FSItemTypeDirectory : FSItemTypeFile;
+		BOOL initial = cookie == FSDirectoryCookieInitial;
+		if (!initial && verifier != dir.verifier) {
+			reply(dir.verifier, [NSError errorWithDomain:FSKitErrorDomain
+			    code:FSErrorInvalidDirectoryCookie userInfo:nil]);
+			return;
 		}
-
-		FSFileName *fname =
-		    [FSFileName nameWithCString:ent.name];
-
-		BOOL canContinue =
-		    [packer packEntryWithName:fname
-		                     itemType:ftype
-		                       itemID:(FSItemID)ent.obj_id
-		                   nextCookie:(FSDirectoryCookie)ent.next_cookie
-		                   attributes:fAttrs];
-		if (!canContinue)
-			break;
-
-		cur_cookie = ent.next_cookie;
+		if (attributes == nil && initial) {
+			if (![packer packEntryWithName:[FSFileName nameWithCString:"."]
+			    itemType:FSItemTypeDirectory itemID:[self fileID:dir.object]
+			    nextCookie:after_dot attributes:nil]) {
+				reply(dir.verifier, nil);
+				return;
+			}
+			cookie = after_dot;
+		}
+		if (attributes == nil && cookie == after_dot) {
+			if (dir.object != _root && dir.parent == 0) {
+				zfs_item_attrs_t raw = {0};
+				int rc = [self statObject:dir.object into:&raw];
+				if (rc != 0 || raw.parent_id == 0) {
+					reply(dir.verifier, posix_error(rc == 0 ? EIO : rc));
+					return;
+				}
+				dir.parent = raw.parent_id;
+			}
+			FSItemID parent = dir.object == _root ? FSItemIDRootDirectory :
+			    [self fileID:dir.parent];
+			if (![packer packEntryWithName:[FSFileName nameWithCString:".."]
+			    itemType:FSItemTypeDirectory itemID:parent
+			    nextCookie:after_dotdot attributes:nil]) {
+				reply(dir.verifier, nil);
+				return;
+			}
+			cookie = after_dotdot;
+		}
+		uint64_t cursor = initial || cookie <= after_dotdot ?
+		    0 : cookie - after_dotdot;
+		for (;;) {
+			zfs_dirent_t entry = {0};
+			zfs_item_attrs_t raw = {0};
+			int rc = _remote != NULL ? zfs_fskit_remote_readdir_next(_remote,
+			    dir.object, cursor, &entry, &raw) : zfs_fskit_readdir_next(
+			    _poolName.UTF8String, dir.object, cursor, &entry, &raw);
+			if (rc != 0) {
+				reply(dir.verifier, posix_error(rc == ENOENT ? 0 : rc));
+				return;
+			}
+			size_t length = strnlen(entry.name, sizeof (entry.name));
+			if (entry.obj_id == 0 || entry.next_cookie == 0 ||
+			    entry.next_cookie == cursor || entry.next_cookie > UINT64_MAX - after_dotdot ||
+			    length == 0 ||
+			    length == sizeof (entry.name)) {
+				reply(dir.verifier, posix_error(EIO));
+				return;
+			}
+			FSItemAttributes *attrs = attributes != nil ?
+			    [self attributesFor:&raw parent:dir.object] : nil;
+			FSFileName *name = [FSFileName nameWithBytes:entry.name length:length];
+			if (![packer packEntryWithName:name itemType:item_type(raw.mode)
+			    itemID:[self fileID:entry.obj_id] nextCookie:entry.next_cookie + after_dotdot
+			    attributes:attrs])
+				break;
+			cursor = entry.next_cookie;
+		}
+		reply(dir.verifier, nil);
 	}
-
-	reply(FSDirectoryVerifierInitial, nil);
 }
 
-/* ------------------------------------------------------------------ */
-#pragma mark - FSVolumeOperations — mutating stubs (read-only PoC)
+#pragma mark - Namespace changes
 
-- (void)createItemNamed:(FSFileName *)name
-                   type:(FSItemType)type
+- (void)createItemNamed:(FSFileName *)name type:(FSItemType)type
             inDirectory:(FSItem *)directory
              attributes:(FSItemSetAttributesRequest *)newAttributes
-           replyHandler:(void (^)(FSItem * _Nullable newItem,
-                                  FSFileName * _Nullable newItemName,
-                                  NSError * _Nullable error))reply
+           replyHandler:(void (^)(FSItem *, FSFileName *, NSError *))reply
 {
-	reply(nil, nil, fs_errorForPOSIXError(EROFS));
+	@synchronized (self) {
+		newAttributes.consumedAttributes = 0;
+		int rc = [self mutationError];
+		ZFSItem *dir = [self liveItem:directory];
+		char component[NAME_MAX + 1];
+		if (rc == 0)
+			rc = dir != nil ? copy_component(name, component, NO) : ESTALE;
+		uint32_t mode = type == FSItemTypeFile ? S_IFREG : S_IFDIR;
+		if (rc == 0 && type != FSItemTypeFile && type != FSItemTypeDirectory)
+			rc = ENOTSUP;
+		FSItemAttribute consumed = creation_ownership(newAttributes);
+		if ([newAttributes isValid:FSItemAttributeMode]) {
+			mode |= newAttributes.mode & 0777;
+			if ((newAttributes.mode & ALLPERMS) == (mode & 0777))
+				consumed |= FSItemAttributeMode;
+		} else {
+			mode |= type == FSItemTypeDirectory ? 0700 : 0600;
+		}
+		uint64_t object = 0;
+		if (rc == 0)
+			rc = zfs_fskit_remote_create(_remote, dir.object, component,
+			    mode, geteuid(), getegid(), &object);
+		if (rc == 0 && object == 0)
+			rc = EIO;
+		if (rc != 0) {
+			reply(nil, nil, posix_error(rc));
+			return;
+		}
+		dir.verifier = ++_lastVerifier;
+		newAttributes.consumedAttributes = consumed;
+		reply([self itemForObject:object parent:dir.object], name, nil);
+	}
+}
+
+- (void)readSymbolicLink:(FSItem *)item
+            replyHandler:(void (^)(FSFileName *, NSError *))reply
+{
+	@synchronized (self) {
+		ZFSItem *zitem = [self liveItem:item];
+		char target[PATH_MAX];
+		int rc = ESTALE;
+		if (zitem != nil)
+			rc = _remote != NULL ? zfs_fskit_remote_readlink(_remote,
+			    zitem.object, target, sizeof (target)) : zfs_fskit_readlink(
+			    _poolName.UTF8String, zitem.object, target, sizeof (target));
+		FSFileName *contents = nil;
+		if (rc == 0) {
+			size_t length = strnlen(target, sizeof (target));
+			if (length == sizeof (target))
+				rc = EIO;
+			else
+				contents = [FSFileName nameWithBytes:target length:length];
+		}
+		reply(contents, posix_error(rc));
+	}
 }
 
 - (void)createSymbolicLinkNamed:(FSFileName *)name
                     inDirectory:(FSItem *)directory
                      attributes:(FSItemSetAttributesRequest *)newAttributes
                    linkContents:(FSFileName *)contents
-                   replyHandler:(void (^)(FSItem * _Nullable newItem,
-                                          FSFileName * _Nullable newItemName,
-                                          NSError * _Nullable error))reply
+                   replyHandler:(void (^)(FSItem *, FSFileName *, NSError *))reply
 {
-	reply(nil, nil, fs_errorForPOSIXError(EROFS));
+	@synchronized (self) {
+		newAttributes.consumedAttributes = 0;
+		int rc = [self mutationError];
+		ZFSItem *dir = [self liveItem:directory];
+		char component[NAME_MAX + 1], target[PATH_MAX];
+		if (rc == 0)
+			rc = dir != nil ? copy_component(name, component, NO) : ESTALE;
+		NSData *bytes = contents.data;
+		if (rc == 0 && bytes.length >= sizeof (target))
+			rc = ENAMETOOLONG;
+		if (rc == 0 && (bytes.length == 0 || memchr(bytes.bytes, '\0', bytes.length)))
+			rc = EINVAL;
+		uint64_t object = 0;
+		if (rc == 0) {
+			memcpy(target, bytes.bytes, bytes.length);
+			target[bytes.length] = '\0';
+			rc = zfs_fskit_remote_symlink(_remote, dir.object, component,
+			    target, geteuid(), getegid(), &object);
+		}
+		if (rc == 0 && object == 0)
+			rc = EIO;
+		if (rc != 0) {
+			reply(nil, nil, posix_error(rc));
+			return;
+		}
+		dir.verifier = ++_lastVerifier;
+		FSItemAttribute consumed = creation_ownership(newAttributes);
+		if ([newAttributes isValid:FSItemAttributeMode] &&
+		    (newAttributes.mode & ALLPERMS) == 0777)
+			consumed |= FSItemAttributeMode;
+		newAttributes.consumedAttributes = consumed;
+		reply([self itemForObject:object parent:dir.object], name, nil);
+	}
 }
 
-- (void)createLinkToItem:(FSItem *)item
-                   named:(FSFileName *)name
+- (void)createLinkToItem:(FSItem *)item named:(FSFileName *)name
              inDirectory:(FSItem *)directory
-            replyHandler:(void (^)(FSFileName * _Nullable linkName,
-                                   NSError * _Nullable error))reply
+            replyHandler:(void (^)(FSFileName *, NSError *))reply
 {
-	reply(nil, fs_errorForPOSIXError(EROFS));
+	@synchronized (self) {
+		int rc = [self mutationError];
+		ZFSItem *zitem = [self liveItem:item];
+		ZFSItem *dir = [self liveItem:directory];
+		char component[NAME_MAX + 1];
+		if (rc == 0)
+			rc = zitem != nil && dir != nil ? copy_component(name, component, NO) : ESTALE;
+		if (rc == 0)
+			rc = zfs_fskit_remote_link(_remote, zitem.object, dir.object, component);
+		if (rc == 0)
+			dir.verifier = ++_lastVerifier;
+		reply(rc == 0 ? name : nil, posix_error(rc));
+	}
 }
 
-- (void)removeItem:(FSItem *)item
-             named:(FSFileName *)name
-     fromDirectory:(FSItem *)directory
-      replyHandler:(void (^)(NSError * _Nullable error))reply
+- (void)removeItem:(FSItem *)item named:(FSFileName *)name
+     fromDirectory:(FSItem *)directory replyHandler:(void (^)(NSError *))reply
 {
-	reply(fs_errorForPOSIXError(EROFS));
+	@synchronized (self) {
+		int rc = [self mutationError];
+		ZFSItem *zitem = [self liveItem:item];
+		ZFSItem *dir = [self liveItem:directory];
+		char component[NAME_MAX + 1];
+		if (rc == 0)
+			rc = zitem != nil && dir != nil ? copy_component(name, component, NO) : ESTALE;
+		if (rc == 0 && zitem.object == _root)
+			rc = EBUSY;
+		zfs_item_attrs_t raw = {0};
+		if (rc == 0)
+			rc = [self statObject:zitem.object into:&raw];
+		if (rc == 0)
+			rc = zfs_fskit_remote_unlink(_remote, dir.object, component,
+			    zitem.object, S_ISDIR(raw.mode));
+		if (rc == 0) {
+			dir.verifier = ++_lastVerifier;
+			[_pendingReclaims addObject:@(zitem.object)];
+		}
+		reply(posix_error(rc));
+	}
 }
 
-- (void)renameItem:(FSItem *)item
-       inDirectory:(FSItem *)sourceDirectory
-             named:(FSFileName *)sourceName
-        toNewName:(FSFileName *)destinationName
-       inDirectory:(FSItem *)destinationDirectory
-          overItem:(FSItem * _Nullable)overItem
-      replyHandler:(void (^)(FSFileName * _Nullable newName,
-                             NSError * _Nullable error))reply
+- (void)renameItem:(FSItem *)item inDirectory:(FSItem *)sourceDirectory
+             named:(FSFileName *)sourceName toNewName:(FSFileName *)destinationName
+       inDirectory:(FSItem *)destinationDirectory overItem:(FSItem *)overItem
+      replyHandler:(void (^)(FSFileName *, NSError *))reply
 {
-	reply(nil, fs_errorForPOSIXError(EROFS));
+	@synchronized (self) {
+		int rc = [self mutationError];
+		ZFSItem *zitem = [self liveItem:item];
+		ZFSItem *source = [self liveItem:sourceDirectory];
+		ZFSItem *destination = [self liveItem:destinationDirectory];
+		ZFSItem *over = [self liveItem:overItem];
+		if (rc == 0 && (zitem == nil || source == nil || destination == nil ||
+		    (overItem != nil && over == nil)))
+			rc = ESTALE;
+		if (rc == 0 && (zitem.object == _root || over.object == _root))
+			rc = EBUSY;
+		char from[NAME_MAX + 1], to[NAME_MAX + 1];
+		if (rc == 0)
+			rc = copy_component(sourceName, from, NO);
+		if (rc == 0)
+			rc = copy_component(destinationName, to, NO);
+		if (rc == 0)
+			rc = zfs_fskit_remote_rename(_remote, source.object, from,
+			    zitem.object, destination.object, to, over.object, over != nil);
+		if (rc == 0 && over != zitem) {
+			zitem.parent = destination.object;
+			source.verifier = ++_lastVerifier;
+			destination.verifier = ++_lastVerifier;
+			if (over != nil)
+				[_pendingReclaims addObject:@(over.object)];
+		}
+		reply(rc == 0 ? destinationName : nil, posix_error(rc));
+	}
 }
 
 @end

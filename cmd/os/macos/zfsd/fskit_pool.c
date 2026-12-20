@@ -1,0 +1,1066 @@
+/* SPDX-License-Identifier: CDDL-1.0 */
+
+#define	FSKIT_NO_POSIX_WRAPPER
+#include <sys/zfs_context.h>
+#include <sys/dmu_objset.h>
+#include <sys/dmu_tx.h>
+#include <sys/dsl_dataset.h>
+#include <sys/sa.h>
+#include <sys/spa.h>
+#include <sys/vdev.h>
+#include <sys/zap.h>
+#include <sys/zfs_znode.h>
+#include <sys/zfs_sa.h>
+#include <libzpool.h>
+#include <libzutil.h>
+#include <zfs_namecheck.h>
+#include <sys/file.h>
+
+#include "fskit_pool.h"
+#include "../ZFSFSKit/zfs_fskit.h"
+
+typedef struct fskit_pool_file {
+	char path[MAXPATHLEN];
+	int fd;
+	dev_t device;
+	ino_t inode;
+	boolean_t vdev_open;
+} fskit_pool_file_t;
+
+/* A directory can never be admitted to the file descriptor registry. */
+static const char missing_path[] = "/";
+static const char lab_pool_comment[] = "openzfs-fskit-lab-v1";
+
+/* Control calls serialize separately from the I/O workers opening vdevs. */
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t files_lock = PTHREAD_MUTEX_INITIALIZER;
+static fskit_pool_file_t files[FSKIT_POOL_VDEVS + 1];
+static size_t file_count;
+static size_t replaced;
+static char pool_name[ZFS_MAX_DATASET_NAME_LEN];
+static boolean_t initialized;
+static boolean_t recovery_pending;
+
+static void create_zpl(objset_t *, nvlist_t *, dmu_tx_t *);
+static int wait_for_replacement(const char *, const char *, const char *);
+
+static int
+open_pinned_file(const char *path, int flags, int *fd)
+{
+	int error = ENOENT;
+
+	if (flags & (O_CREAT | O_TRUNC | O_APPEND))
+		return (EACCES);
+
+	pthread_mutex_lock(&files_lock);
+	for (size_t i = 0; i < file_count; i++) {
+		if (files[i].vdev_open && strcmp(path, files[i].path) == 0) {
+			*fd = fcntl(files[i].fd, F_DUPFD_CLOEXEC, 0);
+			error = *fd < 0 ? errno : 0;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&files_lock);
+	return (error);
+}
+
+static int
+remember_file(const char *path, boolean_t vdev_open)
+{
+	struct stat before, after;
+	char canonical[MAXPATHLEN];
+	int fd, error;
+	int flags = O_RDWR | O_CLOEXEC | O_NONBLOCK;
+
+	if (path == NULL || path[0] != '/')
+		return (EINVAL);
+	if (lstat(path, &before) != 0)
+		return (errno);
+	if (!S_ISREG(before.st_mode) || before.st_nlink != 1 ||
+	    before.st_uid != geteuid() || (before.st_mode & 077) != 0)
+		return (EINVAL);
+	if (realpath(path, canonical) == NULL)
+		return (errno);
+	for (size_t i = 0; i < file_count; i++) {
+		if (strcmp(canonical, files[i].path) == 0 ||
+		    (before.st_dev == files[i].device &&
+		    before.st_ino == files[i].inode))
+			return (EEXIST);
+	}
+
+#ifdef O_NOFOLLOW_ANY
+	flags |= O_NOFOLLOW_ANY;
+#else
+	flags |= O_NOFOLLOW;
+#endif
+	fd = open(canonical, flags);
+	if (fd < 0)
+		return (errno);
+	if (fstat(fd, &after) != 0) {
+		error = errno;
+		goto fail;
+	}
+	if (!S_ISREG(after.st_mode) || after.st_nlink != 1 ||
+	    after.st_uid != geteuid() || (after.st_mode & 077) != 0 ||
+	    after.st_dev != before.st_dev || after.st_ino != before.st_ino) {
+		error = EINVAL;
+		goto fail;
+	}
+	if (after.st_size < SPA_MINDEVSIZE) {
+		error = EOVERFLOW;
+		goto fail;
+	}
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+		error = errno;
+		goto fail;
+	}
+
+	pthread_mutex_lock(&files_lock);
+	fskit_pool_file_t *file = &files[file_count++];
+	(void) strlcpy(file->path, canonical, sizeof (file->path));
+	file->fd = fd;
+	file->device = after.st_dev;
+	file->inode = after.st_ino;
+	file->vdev_open = vdev_open;
+	pthread_mutex_unlock(&files_lock);
+	return (0);
+
+fail:
+	(void) close(fd);
+	return (error);
+}
+
+static void
+forget_file(size_t index)
+{
+	pthread_mutex_lock(&files_lock);
+	(void) close(files[index].fd);
+	file_count--;
+	if (index != file_count)
+		files[index] = files[file_count];
+	pthread_mutex_unlock(&files_lock);
+}
+
+static void
+forget_all_files(void)
+{
+	while (file_count > 0)
+		forget_file(file_count - 1);
+}
+
+static int
+check_blank(int fd)
+{
+	static const unsigned char zeros[64 * 1024];
+	unsigned char data[sizeof (zeros)];
+	struct stat st;
+	off_t offset = 0;
+	boolean_t sparse = B_TRUE;
+
+	if (fstat(fd, &st) != 0)
+		return (errno);
+	while (offset < st.st_size) {
+		off_t end = st.st_size;
+		if (sparse) {
+			off_t start = lseek(fd, offset, SEEK_DATA);
+			if (start < 0 && errno == ENXIO)
+				return (0);
+			if (start < 0 && (errno == EINVAL || errno == ENOTSUP)) {
+				sparse = B_FALSE;
+			} else if (start < 0) {
+				return (errno);
+			} else {
+				end = lseek(fd, start, SEEK_HOLE);
+				if (end < 0)
+					return (errno);
+				offset = start;
+			}
+		}
+
+		while (offset < end) {
+			size_t length = MIN(end - offset, sizeof (data));
+			ssize_t count = pread(fd, data, length, offset);
+			if (count < 0 && errno == EINTR)
+				continue;
+			if (count <= 0)
+				return (count == 0 ? EIO : errno);
+			if (memcmp(data, zeros, count) != 0)
+				return (EEXIST);
+			offset += count;
+		}
+	}
+	return (0);
+}
+
+int
+fskit_pool_init(void)
+{
+	int error = 0;
+
+	pthread_mutex_lock(&pool_lock);
+	if (!initialized) {
+		kernel_set_file_open_hook(open_pinned_file);
+		kernel_set_zpl_create_hook(create_zpl);
+		error = zfs_fskit_init_writable_engine();
+		if (error == 0)
+			initialized = B_TRUE;
+		else {
+			kernel_set_zpl_create_hook(NULL);
+			kernel_set_file_open_hook(NULL);
+		}
+	}
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+void
+fskit_pool_fini(void)
+{
+	pthread_mutex_lock(&pool_lock);
+	if (initialized && pool_name[0] == '\0') {
+		zfs_fskit_fini_writable_engine();
+		kernel_set_zpl_create_hook(NULL);
+		kernel_set_file_open_hook(NULL);
+		initialized = B_FALSE;
+	}
+	pthread_mutex_unlock(&pool_lock);
+}
+
+static int
+check_pool(const char *pool)
+{
+	if (!initialized || pool == NULL || pool_namecheck(pool, NULL, NULL))
+		return (EINVAL);
+	if (recovery_pending || strcmp(pool, pool_name) != 0)
+		return (ENOENT);
+	return (0);
+}
+
+static nvlist_t *
+new_vdev(const char *type)
+{
+	nvlist_t *vdev = fnvlist_alloc();
+	fnvlist_add_string(vdev, ZPOOL_CONFIG_TYPE, type);
+	return (vdev);
+}
+
+static nvlist_t *
+file_vdev(const char *path)
+{
+	nvlist_t *vdev = new_vdev(VDEV_TYPE_FILE);
+	fnvlist_add_string(vdev, ZPOOL_CONFIG_PATH, path);
+	return (vdev);
+}
+
+static nvlist_t *
+pool_props(void)
+{
+	nvlist_t *props = fnvlist_alloc();
+
+	/* A nonempty altroot keeps the initial default cache path empty. */
+	fnvlist_add_string(props, zpool_prop_to_name(ZPOOL_PROP_ALTROOT), "/");
+	fnvlist_add_string(props, zpool_prop_to_name(ZPOOL_PROP_CACHEFILE),
+	    "none");
+	return (props);
+}
+
+/* Bootstrap the ZPL while the new objset's root block pointer is a hole. */
+static void
+create_zpl(objset_t *os, nvlist_t *props, dmu_tx_t *tx)
+{
+	sa_attr_type_t *attrs;
+	sa_handle_t *sa;
+	sa_bulk_attr_t bulk[ZPL_END];
+	uint64_t version = fnvlist_lookup_uint64(props, ZPL_VERSION_STR);
+	uint64_t mode = S_IFDIR | 0755, uid = geteuid(), gid = getegid();
+	uint64_t size = 2, links = 2, generation = dmu_tx_get_txg(tx);
+	uint64_t flags = ZFS_ARCHIVE | ZFS_AV_MODIFIED | ZFS_ACL_TRIVIAL;
+	uint64_t time[2], root, sa_object, unlinked;
+	struct timespec now;
+	int count = 0;
+	uint32_t read_execute = ACE_READ_DATA | ACE_EXECUTE | ACE_READ_ACL |
+	    ACE_READ_ATTRIBUTES | ACE_READ_NAMED_ATTRS | ACE_SYNCHRONIZE;
+	zfs_ace_hdr_t acl[] = {
+		{ ACE_ACCESS_ALLOWED_ACE_TYPE, ACE_OWNER,
+		    read_execute | ACE_WRITE_DATA | ACE_APPEND_DATA |
+		    ACE_DELETE_CHILD | ACE_WRITE_ATTRIBUTES |
+		    ACE_WRITE_NAMED_ATTRS | ACE_WRITE_ACL | ACE_WRITE_OWNER },
+		{ ACE_ACCESS_ALLOWED_ACE_TYPE, ACE_GROUP | ACE_IDENTIFIER_GROUP,
+		    read_execute },
+		{ ACE_ACCESS_ALLOWED_ACE_TYPE, ACE_EVERYONE, read_execute },
+	};
+	uint64_t acl_count = ARRAY_SIZE(acl);
+
+	VERIFY0(zap_create_claim(os, MASTER_NODE_OBJ, DMU_OT_MASTER_NODE,
+	    DMU_OT_NONE, 0, tx));
+	sa_object = zap_create(os, DMU_OT_SA_MASTER_NODE, DMU_OT_NONE, 0, tx);
+	unlinked = zap_create(os, DMU_OT_UNLINKED_SET, DMU_OT_NONE, 0, tx);
+	VERIFY0(zap_add(os, MASTER_NODE_OBJ, ZPL_VERSION_STR,
+	    sizeof (version), 1, &version, tx));
+	VERIFY0(zap_add(os, MASTER_NODE_OBJ, ZFS_SA_ATTRS,
+	    sizeof (sa_object), 1, &sa_object, tx));
+	VERIFY0(zap_add(os, MASTER_NODE_OBJ, ZFS_UNLINKED_SET,
+	    sizeof (unlinked), 1, &unlinked, tx));
+	VERIFY0(sa_setup(os, sa_object, zfs_attr_table, ZPL_END, &attrs));
+
+	root = zap_create_norm(os, 0, DMU_OT_DIRECTORY_CONTENTS, DMU_OT_SA,
+	    dmu_bonus_max(), tx);
+	VERIFY0(sa_handle_get(os, root, NULL, SA_HDL_PRIVATE, &sa));
+	gethrestime(&now);
+	time[0] = now.tv_sec;
+	time[1] = now.tv_nsec;
+#define	ROOT_ATTR(attr, value) \
+	SA_ADD_BULK_ATTR(bulk, count, attrs[attr], NULL, \
+	    &(value), sizeof (value))
+	ROOT_ATTR(ZPL_MODE, mode);
+	ROOT_ATTR(ZPL_SIZE, size);
+	ROOT_ATTR(ZPL_GEN, generation);
+	ROOT_ATTR(ZPL_UID, uid);
+	ROOT_ATTR(ZPL_GID, gid);
+	ROOT_ATTR(ZPL_PARENT, root);
+	ROOT_ATTR(ZPL_FLAGS, flags);
+	ROOT_ATTR(ZPL_ATIME, time);
+	ROOT_ATTR(ZPL_MTIME, time);
+	ROOT_ATTR(ZPL_CTIME, time);
+	ROOT_ATTR(ZPL_CRTIME, time);
+	ROOT_ATTR(ZPL_LINKS, links);
+	ROOT_ATTR(ZPL_DACL_COUNT, acl_count);
+	ROOT_ATTR(ZPL_DACL_ACES, acl);
+	ROOT_ATTR(ZPL_ADDTIME, time);
+#undef ROOT_ATTR
+	VERIFY0(sa_replace_all_by_template(sa, bulk, count, tx));
+	sa_handle_destroy(sa);
+	VERIFY0(zap_add(os, MASTER_NODE_OBJ, ZFS_ROOT_OBJ,
+	    sizeof (root), 1, &root, tx));
+}
+
+static int
+create_pool(const char *pool, nvlist_t *props)
+{
+	nvlist_t *root = new_vdev(VDEV_TYPE_ROOT);
+	nvlist_t *raidz = new_vdev(VDEV_TYPE_RAIDZ);
+	nvlist_t *leaves[FSKIT_POOL_VDEVS];
+	nvlist_t *zpl = fnvlist_alloc();
+	int error;
+
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++)
+		leaves[i] = file_vdev(files[i].path);
+	fnvlist_add_uint64(raidz, ZPOOL_CONFIG_NPARITY, 1);
+	fnvlist_add_nvlist_array(raidz, ZPOOL_CONFIG_CHILDREN,
+	    (const nvlist_t *const *)leaves, FSKIT_POOL_VDEVS);
+	fnvlist_add_nvlist_array(root, ZPOOL_CONFIG_CHILDREN,
+	    (const nvlist_t *const *)&raidz, 1);
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++)
+		nvlist_free(leaves[i]);
+	nvlist_free(raidz);
+
+	fnvlist_add_uint64(zpl, ZPL_VERSION_STR, ZPL_VERSION);
+	fnvlist_add_string(props, zpool_prop_to_name(ZPOOL_PROP_COMMENT),
+	    lab_pool_comment);
+	error = spa_create(pool, root, props, zpl, NULL);
+	nvlist_free(zpl);
+	nvlist_free(root);
+	return (error);
+}
+
+/*
+ * ZFS labels contain the top-level vdev rather than the synthetic root.
+ * Select the newest matching top-level config and reconstruct the root
+ * from the four on-disk leaf GUIDs and the caller's pinned paths.
+ */
+static int
+import_pool(const char *pool, nvlist_t *props,
+    nvlist_t *const labels[FSKIT_POOL_VDEVS], size_t label_count,
+    uint64_t *missing_guid)
+{
+	nvlist_t *best = NULL, *raidz, *root, **leaves;
+	uint_t leaf_count;
+	uint64_t guid = 0, top_guid = 0, best_txg = 0, parities, id;
+	uint64_t leaf_guids[FSKIT_POOL_VDEVS];
+	const char *type;
+
+	for (size_t i = 0; i < label_count; i++) {
+		nvlist_t *label = labels[i];
+		const char *name, *comment;
+		uint64_t txg, label_guid, label_top_guid, children, state;
+
+		if (label == NULL ||
+		    nvlist_lookup_string(label, ZPOOL_CONFIG_POOL_NAME,
+		    &name) != 0 || strcmp(name, pool) != 0 ||
+		    nvlist_lookup_uint64(label, ZPOOL_CONFIG_POOL_GUID,
+		    &label_guid) != 0 || label_guid == 0 ||
+		    nvlist_lookup_uint64(label, ZPOOL_CONFIG_TOP_GUID,
+		    &label_top_guid) != 0 || label_top_guid == 0 ||
+		    nvlist_lookup_uint64(label, ZPOOL_CONFIG_GUID,
+		    &leaf_guids[i]) != 0 || leaf_guids[i] == 0 ||
+		    nvlist_lookup_uint64(label, ZPOOL_CONFIG_POOL_TXG,
+		    &txg) != 0 || txg == 0 ||
+		    nvlist_lookup_uint64(label, ZPOOL_CONFIG_VDEV_CHILDREN,
+		    &children) != 0 || children != 1 ||
+		    nvlist_lookup_uint64(label, ZPOOL_CONFIG_POOL_STATE,
+		    &state) != 0 || (state != POOL_STATE_EXPORTED &&
+		    state != POOL_STATE_ACTIVE))
+			return (EINVAL);
+		/* Avoid importing an unrelated pool with the same geometry. */
+		if (nvlist_lookup_string(label, ZPOOL_CONFIG_COMMENT,
+		    &comment) != 0 || strcmp(comment, lab_pool_comment) != 0)
+			return (EPERM);
+		if (i == 0) {
+			guid = label_guid;
+			top_guid = label_top_guid;
+		}
+		if (guid != label_guid || top_guid != label_top_guid)
+			return (EINVAL);
+		for (size_t j = 0; j < i; j++) {
+			if (leaf_guids[i] == leaf_guids[j])
+				return (EINVAL);
+		}
+		if (txg > best_txg) {
+			best = label;
+			best_txg = txg;
+		}
+	}
+
+	if (nvlist_lookup_nvlist(best, ZPOOL_CONFIG_VDEV_TREE, &raidz) != 0 ||
+	    nvlist_lookup_string(raidz, ZPOOL_CONFIG_TYPE, &type) != 0 ||
+	    strcmp(type, VDEV_TYPE_RAIDZ) != 0 ||
+	    nvlist_lookup_uint64(raidz, ZPOOL_CONFIG_NPARITY, &parities) != 0 ||
+	    parities != 1 ||
+	    nvlist_lookup_uint64(raidz, ZPOOL_CONFIG_ID, &id) != 0 || id != 0 ||
+	    nvlist_lookup_uint64(raidz, ZPOOL_CONFIG_GUID, &id) != 0 ||
+	    id != top_guid ||
+	    nvlist_lookup_nvlist_array(raidz, ZPOOL_CONFIG_CHILDREN,
+	    &leaves, &leaf_count) != 0 || leaf_count != FSKIT_POOL_VDEVS)
+		return (EINVAL);
+
+	unsigned int seen = 0;
+	uint64_t missing = 0;
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++) {
+		uint64_t leaf_guid;
+		size_t j;
+
+		if (nvlist_lookup_string(leaves[i], ZPOOL_CONFIG_TYPE,
+		    &type) != 0 || strcmp(type, VDEV_TYPE_FILE) != 0 ||
+		    nvlist_lookup_uint64(leaves[i], ZPOOL_CONFIG_GUID,
+		    &leaf_guid) != 0 ||
+		    nvlist_lookup_uint64(leaves[i], ZPOOL_CONFIG_ID,
+		    &id) != 0 || id != i ||
+		    nvlist_exists(leaves[i], ZPOOL_CONFIG_CHILDREN))
+			return (EINVAL);
+		for (j = 0; j < label_count && leaf_guids[j] != leaf_guid;
+		    j++)
+			;
+		if (j == label_count) {
+			if (missing_guid == NULL || missing != 0 || leaf_guid == 0)
+				return (EINVAL);
+			missing = leaf_guid;
+			fnvlist_add_string(leaves[i], ZPOOL_CONFIG_PATH,
+			    missing_path);
+			continue;
+		}
+		if (seen & (1U << j))
+			return (EINVAL);
+		seen |= 1U << j;
+		fnvlist_add_string(leaves[i], ZPOOL_CONFIG_PATH, files[j].path);
+	}
+	if (missing_guid != NULL) {
+		if (missing == 0)
+			return (EINVAL);
+		*missing_guid = missing;
+	}
+
+	root = new_vdev(VDEV_TYPE_ROOT);
+	fnvlist_add_uint64(root, ZPOOL_CONFIG_ID, 0);
+	fnvlist_add_uint64(root, ZPOOL_CONFIG_GUID, guid);
+	fnvlist_add_nvlist_array(root, ZPOOL_CONFIG_CHILDREN,
+	    (const nvlist_t *const *)&raidz, 1);
+	fnvlist_add_nvlist(best, ZPOOL_CONFIG_VDEV_TREE, root);
+	nvlist_free(root);
+
+	char import_name[ZFS_MAX_DATASET_NAME_LEN];
+	(void) strlcpy(import_name, pool, sizeof (import_name));
+	return (spa_import(import_name, best, props, 0));
+}
+
+static int
+pool_guid(const char *pool, uint64_t *guid)
+{
+	spa_t *spa;
+	int error = spa_open(pool, &spa, FTAG);
+	if (error == 0) {
+		*guid = spa_guid(spa);
+		spa_close(spa, FTAG);
+	}
+	return (error);
+}
+
+static int
+enable_writes(const char *pool)
+{
+	const char *paths[ARRAY_SIZE(files)];
+	uint64_t guid;
+	int error = pool_guid(pool, &guid);
+
+	if (error != 0)
+		return (error);
+	for (size_t i = 0; i < file_count; i++)
+		paths[i] = files[i].path;
+	return (zfs_fskit_enable_test_writes(pool, guid, paths, file_count));
+}
+
+static int
+open_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
+    boolean_t create)
+{
+	nvlist_t *props, *labels[FSKIT_POOL_VDEVS] = { NULL };
+	int error = 0;
+
+	if (!initialized || pool == NULL || pool_namecheck(pool, NULL, NULL) ||
+	    paths == NULL)
+		return (EINVAL);
+	if (pool_name[0] != '\0')
+		return (strcmp(pool_name, pool) == 0 ? EEXIST : EBUSY);
+
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++) {
+		error = remember_file(paths[i], B_TRUE);
+		if (error != 0)
+			goto out;
+		if (create) {
+			error = check_blank(files[i].fd);
+			if (error != 0)
+				goto out;
+		} else if (zpool_read_label(files[i].fd, &labels[i], NULL) != 0) {
+			error = EIO;
+			goto out;
+		}
+	}
+
+	props = pool_props();
+	error = create ? create_pool(pool, props) :
+	    import_pool(pool, props, labels, FSKIT_POOL_VDEVS, NULL);
+	nvlist_free(props);
+	if (error == 0) {
+		(void) strlcpy(pool_name, pool, sizeof (pool_name));
+		error = enable_writes(pool);
+		if (error == 0 && !create)
+			error = zfs_fskit_drain_unlinked(pool);
+		if (error != 0) {
+			zfs_fskit_disable_test_writes(pool);
+			if (spa_export(pool, NULL, B_FALSE, B_FALSE) == 0)
+				pool_name[0] = '\0';
+		}
+	}
+
+out:
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++)
+		nvlist_free(labels[i]);
+	if (pool_name[0] == '\0')
+		forget_all_files();
+	return (error);
+}
+
+int
+fskit_pool_create(const char *pool, const char *const paths[FSKIT_POOL_VDEVS])
+{
+	pthread_mutex_lock(&pool_lock);
+	int error = open_pool(pool, paths, B_TRUE);
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+int
+fskit_pool_import(const char *pool, const char *const paths[FSKIT_POOL_VDEVS])
+{
+	pthread_mutex_lock(&pool_lock);
+	int error = open_pool(pool, paths, B_FALSE);
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+int
+fskit_pool_export(const char *pool)
+{
+	pthread_mutex_lock(&pool_lock);
+	int error = check_pool(pool);
+
+	if (recovery_pending && pool != NULL && strcmp(pool, pool_name) == 0)
+		error = 0;
+	if (error == 0) {
+		if (!recovery_pending)
+			zfs_fskit_disable_test_writes(pool);
+		error = spa_export(pool, NULL, B_FALSE, B_FALSE);
+		if (error == 0) {
+			pool_name[0] = '\0';
+			recovery_pending = B_FALSE;
+			forget_all_files();
+		} else if (!recovery_pending) {
+			(void) enable_writes(pool);
+		}
+	}
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+int
+fskit_pool_guid(const char *pool, uint64_t *guid)
+{
+	if (guid == NULL)
+		return (EINVAL);
+	pthread_mutex_lock(&pool_lock);
+	int error = check_pool(pool);
+	if (error == 0)
+		error = pool_guid(pool, guid);
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+int
+fskit_pool_status(const char *pool, nvlist_t **config)
+{
+	if (config == NULL)
+		return (EINVAL);
+	*config = NULL;
+
+	pthread_mutex_lock(&pool_lock);
+	int error = check_pool(pool);
+	if (error == 0)
+		error = spa_get_stats(pool, config, NULL, 0);
+	if (error != 0) {
+		nvlist_free(*config);
+		*config = NULL;
+	}
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+int
+fskit_pool_snapshot(const char *pool, const char *snapshot)
+{
+	char name[ZFS_MAX_DATASET_NAME_LEN];
+	int error;
+
+	if (snapshot == NULL ||
+	    zfs_component_namecheck(snapshot, NULL, NULL) != 0)
+		return (EINVAL);
+
+	pthread_mutex_lock(&pool_lock);
+	error = check_pool(pool);
+	if (error == 0 && snprintf(name, sizeof (name), "%s@%s", pool,
+	    snapshot) >= (int)sizeof (name))
+		error = ENAMETOOLONG;
+	if (error == 0) {
+		nvlist_t *snaps = fnvlist_alloc();
+		fnvlist_add_boolean(snaps, name);
+		error = dsl_dataset_snapshot(snaps, NULL, NULL);
+		nvlist_free(snaps);
+	}
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+int
+fskit_pool_scrub(const char *pool)
+{
+	spa_t *spa;
+
+	pthread_mutex_lock(&pool_lock);
+	int error = check_pool(pool);
+	if (error == 0)
+		error = spa_open(pool, &spa, FTAG);
+	if (error == 0) {
+		error = spa_scan(spa, POOL_SCAN_SCRUB);
+		spa_close(spa, FTAG);
+	}
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+static int
+raidz_leaves(nvlist_t *config, nvlist_t ***leaves)
+{
+	nvlist_t *root, **top;
+	const char *type;
+	uint_t top_count, leaf_count;
+	uint64_t parity;
+
+	if (nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE, &root) != 0 ||
+	    nvlist_lookup_nvlist_array(root, ZPOOL_CONFIG_CHILDREN, &top,
+	    &top_count) != 0 || top_count != 1 ||
+	    nvlist_lookup_string(top[0], ZPOOL_CONFIG_TYPE, &type) != 0 ||
+	    strcmp(type, VDEV_TYPE_RAIDZ) != 0 ||
+	    nvlist_lookup_uint64(top[0], ZPOOL_CONFIG_NPARITY, &parity) != 0 ||
+	    parity != 1 ||
+	    nvlist_lookup_nvlist_array(top[0], ZPOOL_CONFIG_CHILDREN, leaves,
+	    &leaf_count) != 0 || leaf_count != FSKIT_POOL_VDEVS)
+		return (EINVAL);
+	return (0);
+}
+
+static int
+file_leaf_info(nvlist_t *leaf, const char **path, uint64_t *state)
+{
+	const char *type;
+	uint64_t *stats;
+	uint_t nstats;
+
+	if (nvlist_lookup_string(leaf, ZPOOL_CONFIG_PATH, path) != 0 ||
+	    nvlist_lookup_string(leaf, ZPOOL_CONFIG_TYPE, &type) != 0 ||
+	    strcmp(type, VDEV_TYPE_FILE) != 0 ||
+	    nvlist_lookup_uint64_array(leaf, ZPOOL_CONFIG_VDEV_STATS,
+	    &stats, &nstats) != 0 ||
+	    nstats <= offsetof(vdev_stat_t, vs_state) / sizeof (uint64_t))
+		return (EINVAL);
+	*state = ((const vdev_stat_t *)stats)->vs_state;
+	return (0);
+}
+
+static int
+attach_replacement(const char *pool, uint64_t guid, size_t replacement)
+{
+	spa_t *spa;
+	int error = spa_open(pool, &spa, FTAG);
+
+	if (error == 0) {
+		nvlist_t *root = new_vdev(VDEV_TYPE_ROOT);
+		nvlist_t *leaf = file_vdev(files[replacement].path);
+		fnvlist_add_nvlist_array(root, ZPOOL_CONFIG_CHILDREN,
+		    (const nvlist_t *const *)&leaf, 1);
+		error = spa_vdev_attach(spa, guid, root, B_TRUE, B_FALSE);
+		nvlist_free(leaf);
+		nvlist_free(root);
+		spa_close(spa, FTAG);
+	}
+	return (error);
+}
+
+static int
+replace_vdev(const char *pool, const char *old_path, size_t replacement)
+{
+	nvlist_t *config = NULL, **leaves;
+	uint64_t guid = 0;
+	int error = spa_get_stats(pool, &config, NULL, 0);
+
+	if (error == 0)
+		error = raidz_leaves(config, &leaves);
+	if (error != 0)
+		goto out;
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++) {
+		const char *path;
+		if (nvlist_lookup_string(leaves[i], ZPOOL_CONFIG_PATH,
+		    &path) == 0 && strcmp(path, old_path) == 0) {
+			error = nvlist_lookup_uint64(leaves[i], ZPOOL_CONFIG_GUID,
+			    &guid);
+			break;
+		}
+	}
+	if (error != 0 || guid == 0) {
+		error = ENODEV;
+		goto out;
+	}
+
+	error = attach_replacement(pool, guid, replacement);
+
+out:
+	nvlist_free(config);
+	return (error);
+}
+
+int
+fskit_pool_replace(const char *pool, const char *old_path, const char *new_path)
+{
+	char canonical[MAXPATHLEN];
+	size_t index;
+	int error, register_error;
+
+	if (old_path == NULL || old_path[0] != '/')
+		return (EINVAL);
+
+	pthread_mutex_lock(&pool_lock);
+	error = check_pool(pool);
+	if (error != 0)
+		goto out;
+	if (file_count != FSKIT_POOL_VDEVS) {
+		error = EBUSY;
+		goto out;
+	}
+	const char *old = realpath(old_path, canonical);
+	if (old == NULL)
+		old = old_path;
+	for (index = 0; index < file_count; index++) {
+		if (strcmp(old, files[index].path) == 0)
+			break;
+	}
+	if (index == file_count) {
+		error = ENODEV;
+		goto out;
+	}
+
+	error = remember_file(new_path, B_TRUE);
+	if (error != 0)
+		goto out;
+	error = check_blank(files[FSKIT_POOL_VDEVS].fd);
+	if (error != 0) {
+		forget_file(FSKIT_POOL_VDEVS);
+		goto out;
+	}
+
+	zfs_fskit_disable_test_writes(pool);
+	error = replace_vdev(pool, files[index].path, FSKIT_POOL_VDEVS);
+	if (error == 0)
+		replaced = index;
+	else
+		forget_file(FSKIT_POOL_VDEVS);
+
+	register_error = enable_writes(pool);
+	if (error == 0)
+		error = register_error;
+
+out:
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+static int
+verify_scan(const char *pool, pool_scan_func_t expected)
+{
+	spa_t *spa;
+	pool_scan_stat_t scan;
+	int error = spa_open(pool, &spa, FTAG);
+	if (error != 0)
+		return (error);
+	error = spa_suspended(spa) ? EIO : spa_scan_get_stats(spa, &scan);
+	spa_close(spa, FTAG);
+	if (error != 0)
+		return (error);
+	if (scan.pss_func != expected)
+		return (ENOENT);
+	if (scan.pss_errors != 0)
+		return (EIO);
+	if (scan.pss_state == DSS_CANCELED)
+		return (ECANCELED);
+	if (scan.pss_state != DSS_FINISHED)
+		return (EBUSY);
+	return (0);
+}
+
+static int
+verify_replacement(const char *pool, const char *old_path,
+    const char *new_path)
+{
+	nvlist_t *config = NULL, **leaves;
+	int error = spa_get_stats(pool, &config, NULL, 0);
+
+	if (error == 0)
+		error = raidz_leaves(config, &leaves);
+	if (error != 0)
+		goto out;
+
+	boolean_t found = B_FALSE;
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++) {
+		const char *path;
+		uint64_t state;
+
+		if (file_leaf_info(leaves[i], &path, &state) != 0 ||
+		    strcmp(path, old_path) == 0 || state != VDEV_STATE_HEALTHY) {
+			error = EIO;
+			goto out;
+		}
+		found |= strcmp(path, new_path) == 0;
+	}
+	if (!found)
+		error = EIO;
+
+out:
+	nvlist_free(config);
+	return (error);
+}
+
+static int
+verify_recovery_sources(const char *pool, uint64_t missing_guid,
+    size_t surviving)
+{
+	nvlist_t *config = NULL, *root, **leaves;
+	unsigned int seen = 0;
+	boolean_t found_missing = B_FALSE;
+	int error = spa_get_stats(pool, &config, NULL, 0);
+
+	if (error == 0)
+		error = raidz_leaves(config, &leaves);
+	if (error != 0)
+		goto out;
+	root = fnvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE);
+	if (nvlist_exists(root, ZPOOL_CONFIG_SPARES) ||
+	    nvlist_exists(root, ZPOOL_CONFIG_L2CACHE)) {
+		error = EINVAL;
+		goto out;
+	}
+
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++) {
+		const char *path;
+		uint64_t state, guid;
+		size_t j;
+
+		error = file_leaf_info(leaves[i], &path, &state);
+		if (error != 0)
+			goto out;
+		error = nvlist_lookup_uint64(leaves[i], ZPOOL_CONFIG_GUID, &guid);
+		if (error != 0)
+			goto out;
+		if (guid == missing_guid) {
+			if (found_missing || strcmp(path, missing_path) != 0 ||
+			    (state != VDEV_STATE_CANT_OPEN &&
+			    state != VDEV_STATE_OFFLINE &&
+			    state != VDEV_STATE_REMOVED)) {
+				error = EINVAL;
+				goto out;
+			}
+			found_missing = B_TRUE;
+			continue;
+		}
+		for (j = 0; j < surviving && strcmp(path, files[j].path) != 0; j++)
+			;
+		if (j == surviving || (seen & (1U << j)) ||
+		    state != VDEV_STATE_HEALTHY) {
+			error = EINVAL;
+			goto out;
+		}
+		seen |= 1U << j;
+	}
+	if (!found_missing || seen != (1U << surviving) - 1)
+		error = EINVAL;
+
+out:
+	nvlist_free(config);
+	return (error);
+}
+
+int
+fskit_pool_recover(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
+    const char *new_path)
+{
+	nvlist_t *labels[FSKIT_POOL_VDEVS] = { NULL };
+	size_t surviving = FSKIT_POOL_VDEVS - 1, missing = 0;
+	uint64_t missing_guid;
+	int error = 0;
+
+	if (pool == NULL || pool_namecheck(pool, NULL, NULL) || paths == NULL)
+		return (EINVAL);
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++)
+		missing += paths[i] == NULL;
+	if (missing != 1)
+		return (EINVAL);
+
+	pthread_mutex_lock(&pool_lock);
+	if (!initialized) {
+		error = EINVAL;
+		goto out;
+	}
+	if (pool_name[0] != '\0') {
+		error = EBUSY;
+		goto out;
+	}
+
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++) {
+		if (paths[i] == NULL)
+			continue;
+		size_t index = file_count;
+		error = remember_file(paths[i], B_TRUE);
+		if (error != 0)
+			goto out;
+		if (zpool_read_label(files[index].fd, &labels[index], NULL) != 0) {
+			error = EIO;
+			goto out;
+		}
+	}
+	error = remember_file(new_path, B_FALSE);
+	if (error == 0)
+		error = check_blank(files[surviving].fd);
+	if (error != 0)
+		goto out;
+
+	nvlist_t *props = pool_props();
+	error = import_pool(pool, props, labels, surviving, &missing_guid);
+	nvlist_free(props);
+	if (error != 0)
+		goto out;
+
+	(void) strlcpy(pool_name, pool, sizeof (pool_name));
+	recovery_pending = B_TRUE;
+	error = verify_recovery_sources(pool, missing_guid, surviving);
+	if (error == 0) {
+		pthread_mutex_lock(&files_lock);
+		files[surviving].vdev_open = B_TRUE;
+		pthread_mutex_unlock(&files_lock);
+		error = attach_replacement(pool, missing_guid, surviving);
+	}
+	if (error == 0)
+		error = wait_for_replacement(pool, missing_path,
+		    files[surviving].path);
+
+	int export_error = spa_export(pool, NULL, B_FALSE, B_FALSE);
+	if (export_error == 0) {
+		pool_name[0] = '\0';
+		recovery_pending = B_FALSE;
+	}
+	if (error == 0)
+		error = export_error;
+
+out:
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++)
+		nvlist_free(labels[i]);
+	if (pool_name[0] == '\0')
+		forget_all_files();
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+static int
+wait_for_scan(const char *pool, boolean_t scrub)
+{
+	boolean_t waited;
+	int error = spa_wait(pool, scrub ? ZPOOL_WAIT_SCRUB :
+	    ZPOOL_WAIT_RESILVER, &waited);
+	if (error == 0)
+		error = verify_scan(pool, scrub ? POOL_SCAN_SCRUB :
+		    POOL_SCAN_RESILVER);
+	return (error);
+}
+
+static int
+wait_for_replacement(const char *pool, const char *old_path,
+    const char *new_path)
+{
+	boolean_t waited;
+	int error = wait_for_scan(pool, B_FALSE);
+
+	/* The scan can finish before the old leaf is detached. */
+	if (error == 0)
+		error = spa_wait(pool, ZPOOL_WAIT_REPLACE, &waited);
+	if (error == 0)
+		error = verify_replacement(pool, old_path, new_path);
+	return (error);
+}
+
+int
+fskit_pool_wait(const char *pool, zpool_wait_activity_t activity)
+{
+	if (activity != ZPOOL_WAIT_SCRUB && activity != ZPOOL_WAIT_RESILVER &&
+	    activity != ZPOOL_WAIT_REPLACE)
+		return (EINVAL);
+
+	pthread_mutex_lock(&pool_lock);
+	int error = check_pool(pool);
+	if (error == 0) {
+		boolean_t scrub = activity == ZPOOL_WAIT_SCRUB;
+		if (!scrub && file_count > FSKIT_POOL_VDEVS) {
+			error = wait_for_replacement(pool, files[replaced].path,
+			    files[FSKIT_POOL_VDEVS].path);
+			if (error == 0)
+				forget_file(replaced);
+		} else {
+			error = wait_for_scan(pool, scrub);
+		}
+	}
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}

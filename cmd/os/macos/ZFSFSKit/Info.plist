@@ -39,7 +39,11 @@
 		<key>FSSupportsBlockResources</key>
 		<true/>
 		<key>FSSupportsServerURLs</key>
-		<false/>
+		<true/>
+		<key>FSSupportedSchemes</key>
+		<array>
+			<string>zfs</string>
+		</array>
 
 		<!--
 		    FSActivateOptionSyntax — tells fskitd to drive the UserFS activate
@@ -47,7 +51,6 @@
 		    lifs.kext creates the VFS mount point when mountWithOptions: calls
 		    reply(nil).
 		    FSCheckOptionSyntax — no flags needed for ZFS self-check.
-		    FSVolumeAlwaysIgnoreOwnership — suppress ownership prompts.
 		-->
 		<key>FSActivateOptionSyntax</key>
 		<dict>
@@ -59,8 +62,6 @@
 			<key>shortOptions</key>
 			<string></string>
 		</dict>
-		<key>FSVolumeAlwaysIgnoreOwnership</key>
-		<true/>
 
 		<!--
 		    FSMediaTypes: partition type GUIDs / content hints fskitd uses to

@@ -3,28 +3,76 @@ if BUILD_FSKIT
 #
 # ZFSFSKit — OpenZFS FSKit filesystem extension
 #
-# Builds ZFSFSKit.appex, a macOS system extension that presents ZFS pools
+# Builds ZFSFSKit.appex, an ExtensionKit bundle that presents ZFS pools
 # as FSKit volumes (probeResource / loadResource / FSVolumeOperations).
 #
 # The Objective-C sources are compiled with ARC; the C bridge (zfs_fskit.c)
 # links against the same ZFS libraries as zfsd.
 #
-# The binary is assembled into an .appex bundle via install-data-local.
+# The fskit-lab target builds the .appex, the service and test programs.
 #
 
-noinst_PROGRAMS += ZFSFSKit
+noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool
+check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
+	fskit-volume-test fskit-frontend-test
+
+fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h
+fskit_volume_test_SOURCES = $(fskit_ui) $(fskit_engine) $(fskit_client) tests/fskit/test_volume.m
+fskit_volume_test_CPPFLAGS = $(fskit_flags) -DZFS_FSKIT_NO_EXTENSION_MAIN
+fskit_volume_test_OBJCFLAGS = -fobjc-arc
+fskit_volume_test_LDADD = $(ZFSFSKit_LDADD)
+fskit_volume_test_LDFLAGS = $(ZFSFSKit_LDFLAGS)
+
+fskit_frontend_test_SOURCES = $(fskit_ui) tests/fskit/test_frontend.m
+fskit_frontend_test_CPPFLAGS = -DFSKIT -DZFS_FSKIT_NO_EXTENSION_MAIN \
+	-idirafter $(srcdir)/lib/libspl/include/os/macos -I$(srcdir)/%D%
+fskit_frontend_test_OBJCFLAGS = -fobjc-arc
+fskit_frontend_test_LDFLAGS = -framework Foundation -framework FSKit
+
+ZFSFSKitActivator_SOURCES = %D%/ZFSFSKitActivator.m
+ZFSFSKitActivator_CPPFLAGS = -I$(srcdir)/%D%
+ZFSFSKitActivator_OBJCFLAGS = -fobjc-arc
+ZFSFSKitActivator_LDFLAGS = -framework Foundation -framework FSKit
+
+FSKIT_APP_GROUP = group.org.openzfsonosx.fskit
+fskit_group = -DFSKIT_APP_GROUP=\"$(FSKIT_APP_GROUP)\"
+fskit_common = %D%/fskit_rpc.h %D%/fskit_rpc.m
+fskit_client = $(fskit_common) %D%/fskit_client.c %D%/fskit_client.h
+fskit_engine = %D%/zfs_fskit.c %D%/zfs_fskit.h
+fskit_pool = $(fskit_engine) cmd/os/macos/zfsd/fskit_pool.c cmd/os/macos/zfsd/fskit_pool.h
+fskit_flags = $(AM_CPPFLAGS) $(LIBZPOOL_CPPFLAGS) -I$(srcdir)/%D% -I$(srcdir)/cmd/os/macos/zfsd
+
+zfs_fskit_pool_SOURCES = $(fskit_pool) $(fskit_common) cmd/os/macos/zfsd/fskit_service.c
+zfs_fskit_pool_CPPFLAGS = $(fskit_flags) $(fskit_group)
+zfs_fskit_pool_OBJCFLAGS = -fobjc-arc
+zfs_fskit_pool_LDADD = $(ZFSFSKit_LDADD)
+zfs_fskit_pool_LDFLAGS = -framework Foundation -framework IOKit -framework CoreFoundation
+
+fskit_pool_test_SOURCES = $(fskit_pool) tests/fskit/test_pool.c
+fskit_pool_test_CPPFLAGS = $(fskit_flags)
+fskit_pool_test_LDADD = $(ZFSFSKit_LDADD)
+fskit_pool_test_LDFLAGS = $(zfs_fskit_pool_LDFLAGS)
+
+fskit_mutations_test_SOURCES = $(fskit_pool) tests/fskit/test_mutations.c
+fskit_mutations_test_CPPFLAGS = $(fskit_flags)
+fskit_mutations_test_LDADD = $(ZFSFSKit_LDADD)
+fskit_mutations_test_LDFLAGS = $(zfs_fskit_pool_LDFLAGS)
+
+fskit_remote_test_SOURCES = $(fskit_client) tests/fskit/test_remote.c
+fskit_remote_test_CPPFLAGS = -I$(srcdir)/%D%
+fskit_remote_test_CFLAGS = -Wall -Wextra -std=gnu99
+fskit_remote_test_OBJCFLAGS = -fobjc-arc
+fskit_remote_test_LDFLAGS = -framework Foundation
 
 # FSKIT is defined globally by AC_DEFINE (config.h) when --enable-fskit is
 # configured; that activates the fskit_posix.h shim (open/stat/fstat_blk
 # redirects) for all translation units including these.
-ZFSFSKit_CPPFLAGS  = $(AM_CPPFLAGS) $(LIBZPOOL_CPPFLAGS)
+ZFSFSKit_CPPFLAGS  = $(AM_CPPFLAGS) $(LIBZPOOL_CPPFLAGS) -DFSKIT_EXTENSION=1 $(fskit_group)
 ZFSFSKit_CFLAGS    = $(AM_CFLAGS)
 ZFSFSKit_OBJCFLAGS = -fobjc-arc $(AM_CPPFLAGS) $(LIBZPOOL_CPPFLAGS)
 
 ZFSFSKit_SOURCES = \
-	%D%/ZFSFileSystem.m \
-	%D%/ZFSVolume.m \
-	%D%/zfs_fskit.c
+	$(fskit_ui) $(fskit_engine) $(fskit_client)
 
 # libzpool before libzfs: ensures spa_import / fstat64_blk in libzpool resolve
 # fskit_register_device and fskit_fstat_blk to libspl (which libzpool links
@@ -38,7 +86,6 @@ ZFSFSKit_LDADD = \
 	libspl.la
 
 ZFSFSKit_LDFLAGS = \
-	-lobjc \
 	-framework FSKit \
 	-framework Foundation \
 	-framework IOKit \
@@ -81,5 +128,14 @@ fskit-fs-bundle-install-hook:
 
 clean-local:
 	rm -rf ZFSFSKit.appex
+
+dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
+	%D%/Info.plist %D%/ZFSFSKit.entitlements %D%/zfs-fskit-pool.entitlements
+
+.PHONY: fskit-lab check-fskit
+fskit-lab: $(APPEX_PLIST) ZFSFSKitActivator zfs-fskit-pool $(check_PROGRAMS)
+
+check-fskit: fskit-lab
+	$(SHELL) $(srcdir)/tests/fskit/run.sh
 
 endif # BUILD_FSKIT

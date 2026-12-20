@@ -1,0 +1,33 @@
+# FSKit verification on Apple Silicon
+
+The development build ran on arm64 macOS 27.2.1 using the macOS 27.3 SDK.
+The suite uses disposable 128 MiB regular files on APFS. It needs no system
+mount, raw device access, kext, root privileges or signing identity.
+
+Run `./scripts/fskit-build.sh` and `make check-fskit` at the repository root.
+The second command creates fresh data under `.local-build/` on each run.
+
+| Test | Result | What was verified |
+| --- | --- | --- |
+| [Pool](test_pool.c) | Passed | RAIDZ1 with four file leaves, snapshots, clean scrub, replacement and reimport in a new process |
+| [Recovery](test_pool.c) | Passed | 512 KiB compared byte for byte after clearing the data region of one leaf and separately after losing one whole image |
+| [Import restrictions](test_pool.c) | Passed | Duplicate and nonempty images rejected on creation. A pool with the same name and geometry but the wrong marker was rejected on import and recovery |
+| [Filesystem](test_mutations.c) | Passed | Sparse writes, shrink and re-extension, cross-directory rename, hard links, a 1023-byte symbolic link, deferred deletion and reimport |
+| [Callback unit tests](test_frontend.m) | Passed | Read-only enforcement, invalid URLs, partial I/O, handle lifetime, injected sync failures, forced deactivation |
+| [Transport](test_remote.c) | Passed | Peer session, protocol bounds, stale handles, 524,307 bytes verified across replacement and subsequent recovery |
+| [Volume integration](test_volume.m) | Passed | Objective-C probe, load, activate, create, write, read, remove and unload against the running pool service |
+
+A separate restart check ended the foreground service abruptly after the
+client had synchronized and exited. A new process on a fresh socket imported
+the same images, verified the payload and completed a scrub. This covers one
+post-sync interruption. It does not establish power-loss safety, recovery
+during a resilver or durability of unsynchronized writes.
+
+## Coverage limits
+
+The callback tests invoke FSKit directly. The live test supplies the task
+options and mutable buffer in process. There was no signed ExtensionKit
+installation, App Group sandbox validation, kernel-managed item receipt,
+Finder mount, physical SSD test or independent OpenZFS compatibility test.
+The SDK reports deprecated FSKit Operations protocols. The build retains
+them for the existing block-resource client. This is a development result.

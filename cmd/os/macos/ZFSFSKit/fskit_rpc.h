@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: CDDL-1.0
+#ifndef ZFS_FSKIT_RPC_H
+#define ZFS_FSKIT_RPC_H
+#include "zfs_fskit.h"
+#include <sys/socket.h>
+#include <sys/un.h>
+
+/* Private, local protocol. Both peers must use the same build and ABI.
+ * No pointers, file paths, ioctls, packed nvlists or device descriptors. */
+#define FSR_VERSION 0x5a460003u
+#define FSR_MAX_LINK 1024u
+#define FSR_MAX_IO (256u * 1024u)
+enum fsr_op {
+	FSR_PROBE = 1, FSR_OPEN, FSR_ROOT, FSR_STATFS, FSR_GETATTR, FSR_LOOKUP,
+	FSR_READDIR, FSR_READ, FSR_CREATE, FSR_WRITE, FSR_TRUNCATE,
+	FSR_UNLINK, FSR_RENAME, FSR_RECLAIM, FSR_SYNC,
+	FSR_SYMLINK, FSR_READLINK, FSR_LINK
+};
+
+typedef struct fsr_request {
+	uint32_t version, op, length, flags;
+	uint64_t obj, value, target, expected;
+	char name[256], other[256];
+} fsr_request_t;
+
+typedef struct fsr_reply {
+	uint32_t version, error;
+	uint64_t value[4];
+	zfs_item_attrs_t attr;
+	zfs_dirent_t dirent;
+} fsr_reply_t;
+
+int fsr_address(struct sockaddr_un *);
+int fsr_check_peer(int);
+int fsr_send(int, const void *, size_t);
+int fsr_recv(int, void *, size_t);
+#endif

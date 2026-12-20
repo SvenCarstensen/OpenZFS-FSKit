@@ -4,7 +4,6 @@
 <dict>
 	<!--
 	    FSKit filesystem extension entitlement.
-	    Apple will grant this to third-party filesystem developers.
 	    The team-prefixed app-identifier is required by ExtensionKit for
 	    sandbox validation — substitute your actual Team ID for "ADHOC".
 	-->
@@ -19,6 +18,11 @@
 	    FSKit extensions MUST run in the App Sandbox — ExtensionKit rejects
 	    any extension process that lacks this entitlement.
 	-->
+	<!-- Replace the sample group in both signing templates and the build. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.org.openzfsonosx.fskit</string>
+	</array>
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
 </dict>
