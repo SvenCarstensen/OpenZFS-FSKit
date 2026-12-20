@@ -57,6 +57,12 @@ active session, and an attempt to overwrite the pool. Reversing UUID order
 preserved the correct topology. SHA-256 digests of all four images were
 unchanged across read-only operations and rejected writes.
 
+The automated virtual disk lifecycle test also passed after disconnecting
+and reattaching the images in reverse order. With one image detached, it
+read the same payload from the three survivors. The service refused writes
+and the image digests stayed unchanged. The test reattached all four,
+removed its test payload and detached all image devices.
+
 ## Signed development build
 
 In a separate local check, Apple Development profiles for the host, module
@@ -66,6 +72,31 @@ Code signature and embedded profile checks passed. After the signed
 host launched, FSClient listed the extension. The signed pool service
 used its default App Group socket to accept a 524,307-byte test write.
 A second read-only session verified the payload and refused mutations.
+After a restart, a new signed service test wrote 8,388,665 bytes and a
+text file, scrubbed the pool and verified both files after a read-only
+reimport. All four image digests stayed unchanged during this read-only
+session.
+
+## Optional signed mount test
+
+Enable the installed filesystem extension in System Settings, stop any
+existing service using the same App Group, and run the test as the current
+user. Supply the actual installed app. The test checks the Apple signature
+and the exact enabled extension path reported by FSClient.
+
+```sh
+python3 -B tests/fskit/test_signed_mount.py "$HOME/Applications/ZFSFSKit.app"
+```
+
+This opt-in test creates four temporary 128 MiB regular files beneath
+`.local-build`. It requests a writable FSKit mount, writes and verifies a
+payload, unmounts and exports, then repeats the read through a read-only
+mount. It never requests a forced unmount. If a mount cannot be identified
+or is still busy, the test reports its retained directory and helper PID.
+Close open files and unmount the test volume normally before stopping the
+reported helper. Wait for export before deleting the test directory.
+The test exercises the macOS mount and file APIs. Visual verification in
+Finder is separate.
 
 ## Coverage limits
 
