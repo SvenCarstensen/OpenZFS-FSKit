@@ -122,11 +122,21 @@ physical member or exercise reconnection after a reboot.
 
 Run `make check-fskit-installer` for the separate Swift and packaging
 checks. They use mock inventories and a disposable home directory.
-The activator tests mock Finder's volume list, including duplicate entries,
-conflicts, failed lookups, and a mount change during registration.
+The activator tests mock Finder's volume list, including repeated updates,
+hidden and conflicting entries, failed lookups, and a mount change during
+registration. They also check the source, path and mount type used by
+`refresh-finder`. A successful list update alone does not establish that
+Finder rendered a visible row.
 Run `tests/fskit/test_menu.sh` for the menu's inventory, status and request
 logic using synthetic inputs. These tests run without launching the menu,
 executing its pool commands or accessing real devices or status files.
+
+The host action tests cover a running or stopped host with a mounted,
+unmounted or unknown volume state and an idle or busy session. Opening a
+running host by URL through Launch Services previously caused PlugInKit
+to terminate the filesystem extension. The menu now activates that
+process directly. It can launch the host by URL only when the host is
+absent, the session is idle and the mount table is clear.
 
 Build 2416 runs interactive commands in the invoking terminal's foreground
 process group. The menu and CLI tests open private pseudo-terminals and

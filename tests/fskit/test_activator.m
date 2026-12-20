@@ -28,6 +28,7 @@ static bool external_read_only;
 static NSArray<NSDictionary *> *finder_entries;
 static unsigned finder_list_requests;
 static unsigned finder_insert_requests;
+static unsigned finder_refresh_requests;
 static bool finder_list_available = true;
 static bool finder_list_changed;
 static bool finder_insert_fails;
@@ -120,11 +121,26 @@ mock_item_url(LSSharedFileListItemRef item, LSSharedFileListResolutionFlags flag
 	return ((CFURLRef)CFBridgingRetain(entry[@"url"]));
 }
 
+static CFTypeRef
+mock_item_property(LSSharedFileListItemRef item, CFStringRef property)
+{
+	assert(CFEqual(property, kLSSharedFileListItemHidden));
+	NSDictionary *entry = (__bridge NSDictionary *)item;
+	return (CFBridgingRetain(entry[@"hidden"]));
+}
+
+static IconRef
+mock_item_icon(LSSharedFileListItemRef item)
+{
+	assert([finder_entries indexOfObjectIdenticalTo:(__bridge NSDictionary *)item] != NSNotFound);
+	return (NULL);
+}
+
 static LSSharedFileListItemRef
 mock_list_insert(LSSharedFileListRef list, LSSharedFileListItemRef after, CFStringRef name,
     IconRef icon, CFURLRef url, CFDictionaryRef properties, CFArrayRef clear)
 {
-	assert(list != NULL && after == kLSSharedFileListItemLast);
+	assert(list != NULL);
 	assert(icon == NULL && properties == NULL && clear == NULL);
 	assert(CFEqual(name, CFSTR("Pool")));
 	NSURL *target = (__bridge NSURL *)url;
@@ -132,6 +148,22 @@ mock_list_insert(LSSharedFileListRef list, LSSharedFileListItemRef after, CFStri
 	finder_insert_requests++;
 	if (finder_insert_fails)
 		return (NULL);
+	for (NSUInteger i = 0; i < finder_entries.count; i++) {
+		NSDictionary *entry = finder_entries[i];
+		NSURL *previous = entry[@"url"];
+		if (!previous.isFileURL || (previous.host.length != 0 &&
+		    [previous.host caseInsensitiveCompare:@"localhost"] != NSOrderedSame) ||
+		    ![previous.path isEqualToString:target.path])
+			continue;
+		assert([entry[@"name"] isEqualToString:(__bridge NSString *)name]);
+		assert(entry[@"hidden"] == nil || [entry[@"hidden"] isEqual:@NO]);
+		assert(target != previous);
+		assert(after == (i == 0 ? kLSSharedFileListItemBeforeFirst :
+		    (__bridge LSSharedFileListItemRef)finder_entries[i - 1]));
+		finder_refresh_requests++;
+		return ((LSSharedFileListItemRef)CFBridgingRetain(entry));
+	}
+	assert(after == kLSSharedFileListItemLast);
 	NSDictionary *entry = @{@"name": (__bridge NSString *)name, @"url": target};
 	finder_entries = [finder_entries arrayByAddingObject:entry];
 	return ((LSSharedFileListItemRef)CFBridgingRetain(entry));
@@ -148,9 +180,13 @@ mock_list_insert(LSSharedFileListRef list, LSSharedFileListItemRef after, CFStri
 #define LSSharedFileListGetSeedValue mock_list_seed
 #define LSSharedFileListItemCopyDisplayName mock_item_name
 #define LSSharedFileListItemCopyResolvedURL mock_item_url
+#define LSSharedFileListItemCopyProperty mock_item_property
+#define LSSharedFileListItemCopyIconRef mock_item_icon
 #define LSSharedFileListInsertItemURL mock_list_insert
 #include "ZFSFSKitActivator.m"
 #undef LSSharedFileListInsertItemURL
+#undef LSSharedFileListItemCopyIconRef
+#undef LSSharedFileListItemCopyProperty
 #undef LSSharedFileListItemCopyResolvedURL
 #undef LSSharedFileListItemCopyDisplayName
 #undef LSSharedFileListGetSeedValue
@@ -566,6 +602,7 @@ check_finder_locations(void)
 	NSURL *url = [NSURL fileURLWithPath:@(fixture_path) isDirectory:YES];
 	finder_list_requests = 0;
 	finder_insert_requests = 0;
+	finder_refresh_requests = 0;
 	finder_entries = @[];
 	check_mount_cli_output(url, @"Pool");
 	assert(finder_list_requests == 0);
@@ -574,42 +611,113 @@ check_finder_locations(void)
 	assert(finder_list_requests == 0);
 
 	/* An unresolved volume with another name does not prevent an insertion. */
-	finder_entries = @[@{@"name": @"Unrelated"}];
+	NSDictionary *unrelated = @{@"name": @"Unrelated"};
+	finder_entries = @[unrelated];
 	check_mount_cli_output(url, @"Pool");
-	assert(finder_insert_requests == 1 && finder_entries.count == 2);
+	assert(finder_insert_requests == 1 && finder_refresh_requests == 0 && finder_entries.count == 2);
+	NSArray *original = finder_entries;
 	check_mount_cli_output(url, @"Pool");
-	assert(finder_insert_requests == 1);
+	assert(finder_insert_requests == 2 && finder_refresh_requests == 1 && finder_entries == original);
 
-	/* Preserve an item at the same path even when Finder uses another label. */
-	finder_entries = @[@{@"name": @"Existing label", @"url": url}];
+	/* Refresh a first-position localhost entry with an explicit visible flag. */
+	NSDictionary *matching = @{@"name": @"Pool", @"url": url};
+	finder_entries = @[@{@"name": @"Pool",
+	    @"url": [NSURL URLWithString:@"file://localhost/Volumes/Synthetic%20Pool/"],
+	    @"hidden": @NO}, unrelated];
+	original = finder_entries;
 	check_mount_cli_output(url, @"Pool");
-	assert(finder_insert_requests == 1);
-	finder_entries = @[@{@"name": @"POOL"}];
-	check_mount_cli_output(url, @"Pool");
-	assert(finder_insert_requests == 1);
+	assert(finder_insert_requests == 3 && finder_refresh_requests == 2 && finder_entries == original);
 
-	finder_entries = @[];
+	/* Preserve different labels, paths, hidden entries and ambiguous matches. */
+	NSArray *protected = @[
+	    @[@{@"name": @"Existing label", @"url": url}],
+	    @[@{@"name": @"Pool", @"url": [NSURL fileURLWithPath:@"/Volumes/Other"]}],
+	    @[@{@"name": @"Pool", @"url": [NSURL fileURLWithPath:@"/Volumes/synthetic pool"]}],
+	    @[@{@"name": @"Pool", @"url": [NSURL URLWithString:@"file://elsewhere/Volumes/Synthetic%20Pool/"]}],
+	    @[@{@"name": @"Remote", @"url": [NSURL URLWithString:@"file://elsewhere/Volumes/Synthetic%20Pool/"]}],
+	    @[@{@"name": @"POOL", @"url": url}],
+	    @[@{@"name": @"Pool"}],
+	    @[@{@"name": @"Pool", @"url": url, @"hidden": @YES}],
+	    @[@{@"name": @"Pool", @"url": url, @"hidden": @"unknown"}],
+	    @[matching, matching],
+	    @[matching, @{@"name": @"Existing label", @"url": url}],
+	];
+	for (NSArray *items in protected) {
+		finder_entries = items;
+		check_mount_cli_output(url, @"Pool");
+		assert(finder_insert_requests == 3 && finder_entries == items);
+	}
+
+	finder_entries = @[matching];
+	original = finder_entries;
 	struct statfs replaced = fixture_mount;
 	replaced.f_fsid.val[1]++;
 	next_statfs = &replaced;
 	check_mount_cli_output(url, @"Pool");
-	assert(finder_insert_requests == 1);
+	assert(finder_insert_requests == 3 && finder_entries == original);
 	finder_list_changed = true;
 	check_mount_cli_output(url, @"Pool");
-	assert(finder_insert_requests == 1);
+	assert(finder_insert_requests == 3 && finder_entries == original);
 	finder_list_changed = false;
 
 	finder_entries = nil;
 	check_mount_cli_output(url, @"Pool");
-	assert(finder_insert_requests == 1);
+	assert(finder_insert_requests == 3);
 	finder_entries = @[];
 	finder_list_available = false;
 	check_mount_cli_output(url, @"Pool");
-	assert(finder_insert_requests == 1);
+	assert(finder_insert_requests == 3);
 	finder_list_available = true;
 	finder_insert_fails = true;
 	check_mount_cli_output(url, @"Pool");
-	assert(finder_insert_requests == 2 && finder_entries.count == 0);
+	assert(finder_insert_requests == 4 && finder_entries.count == 0);
+	finder_entries = original;
+	check_mount_cli_output(url, @"Pool");
+	assert(finder_insert_requests == 5 && finder_refresh_requests == 2 && finder_entries == original);
+	finder_insert_fails = false;
+}
+
+static void
+check_refresh_finder_cli(void)
+{
+	NSURL *url = [NSURL fileURLWithPath:@(fixture_path) isDirectory:YES];
+	finder_entries = @[@{@"name": @"Pool", @"url": url}];
+	mount_present = true;
+	struct statfs original = fixture_mount;
+	unsigned changes = finder_insert_requests;
+	assert(refresh_finder_cli("Pool", fixture_path) == 0);
+	changes++;
+	assert(finder_insert_requests == changes && finder_entries.count == 1);
+
+	assert(refresh_finder_cli("Pool", "/Volumes/Synthetic Pool/") == 1);
+	assert(refresh_finder_cli("Pool", "/Volumes/../Volumes/Synthetic Pool") == 1);
+	assert(refresh_finder_cli("Pool", "Volumes/Synthetic Pool") == 1);
+	assert(refresh_finder_cli("Pool", "/tmp/Synthetic Pool") == 1);
+	assert(refresh_finder_cli("Pool", "/Volumes/Other") == 1);
+	assert(refresh_finder_cli("Other", fixture_path) == 1);
+	assert(refresh_finder_cli("Invalid/Pool", fixture_path) == 1);
+	assert(finder_insert_requests == changes);
+
+	strlcpy(fixture_mount.f_mntfromname, "zfs://localhost/%50ool", sizeof (fixture_mount.f_mntfromname));
+	assert(refresh_finder_cli("Pool", fixture_path) == 1);
+	assert(finder_insert_requests == changes);
+	strlcpy(fixture_mount.f_mntfromname, "Pool", sizeof (fixture_mount.f_mntfromname));
+	assert(refresh_finder_cli("Pool", fixture_path) == 0);
+	changes++;
+	assert(finder_insert_requests == changes);
+	fixture_mount.f_flags_ext = 0;
+	assert(refresh_finder_cli("Pool", fixture_path) == 1);
+	fixture_mount = original;
+
+	struct statfs replaced = original;
+	replaced.f_fsid.val[1]++;
+	next_statfs = &replaced;
+	assert(refresh_finder_cli("Pool", fixture_path) == 1);
+	strlcpy(replaced.f_mntfromname, "zfs://localhost/Other", sizeof (replaced.f_mntfromname));
+	replaced.f_fsid = original.f_fsid;
+	next_statfs = &replaced;
+	assert(refresh_finder_cli("Pool", fixture_path) == 1);
+	assert(finder_insert_requests == changes);
 }
 
 int
@@ -627,6 +735,7 @@ main(int argc, char **argv)
 		check_mount_lifecycle();
 		check_unmount_fallback();
 		check_finder_locations();
+		check_refresh_finder_cli();
 		puts("FSKit activator validation, mocked mount lifecycle and Finder locations passed");
 		return (0);
 	}

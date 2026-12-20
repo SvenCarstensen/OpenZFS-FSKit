@@ -265,7 +265,7 @@ same_mount(fsid_t lhs, fsid_t rhs)
 }
 
 static BOOL
-is_pool_mount(struct statfs *entry, NSString *pool)
+is_pool_mount(const struct statfs *entry, NSString *pool)
 {
 	if ((entry->f_flags & MNT_ROOTFS) || !(entry->f_flags_ext & MNT_EXT_FSKIT))
 		return (NO);
@@ -321,47 +321,85 @@ matches_mount_point(NSURL *url, const struct statfs *expected)
 /* Finder shows entries in the mounted volumes list under Locations. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-static void
+static BOOL
+finder_item_visible(LSSharedFileListItemRef item)
+{
+	CFTypeRef hidden = LSSharedFileListItemCopyProperty(item, kLSSharedFileListItemHidden);
+	if (hidden == NULL)
+		return (YES);
+	BOOL visible = CFGetTypeID(hidden) == CFBooleanGetTypeID() &&
+	    !CFBooleanGetValue((CFBooleanRef)hidden);
+	CFRelease(hidden);
+	return (visible);
+}
+
+static BOOL
 add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
 {
-	if (!valid_pool(pool))
-		return;
+	if (!valid_pool(pool) || !is_pool_mount(entry, pool))
+		return (NO);
+	/* Use a fresh URL for the active mount, without the resolved item's
+	 * cached resource attributes or bookmark. */
+	NSURL *target = [NSURL fileURLWithFileSystemRepresentation:entry->f_mntonname
+	    isDirectory:YES relativeToURL:nil];
+	NSString *targetPath = target.path;
+	if (![targetPath isEqualToString:url.path])
+		return (NO);
+
 	LSSharedFileListRef list = LSSharedFileListCreate(NULL,
 	    kLSSharedFileListFavoriteVolumes, NULL);
 	if (list == NULL)
-		return;
+		return (NO);
+	BOOL updated = NO;
 	UInt32 seed;
 	CFArrayRef snapshot = LSSharedFileListCopySnapshot(list, &seed);
 	if (snapshot != NULL) {
-		BOOL found = NO;
+		BOOL blocked = NO;
+		LSSharedFileListItemRef refresh = NULL;
+		LSSharedFileListItemRef after = kLSSharedFileListItemLast;
 		for (CFIndex i = 0; i < CFArrayGetCount(snapshot); i++) {
 			LSSharedFileListItemRef item = (LSSharedFileListItemRef)CFArrayGetValueAtIndex(snapshot, i);
 			NSString *name = CFBridgingRelease(LSSharedFileListItemCopyDisplayName(item));
-			if (name != nil && [name caseInsensitiveCompare:pool] == NSOrderedSame) {
-				found = YES;
-				break;
-			}
 			NSURL *existing = CFBridgingRelease(LSSharedFileListItemCopyResolvedURL(item,
 			    kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes, NULL));
-			NSString *path = existing.path;
-			found = existing.isFileURL && (existing.host.length == 0 ||
-			    [existing.host.lowercaseString isEqualToString:@"localhost"]) &&
-			    path != nil && [path caseInsensitiveCompare:url.path] == NSOrderedSame;
+			BOOL local = existing.isFileURL && (existing.host.length == 0 ||
+			    [existing.host caseInsensitiveCompare:@"localhost"] == NSOrderedSame);
+			NSString *path = existing.isFileURL ? existing.path : nil;
+			BOOL sameName = name != nil && [name caseInsensitiveCompare:pool] == NSOrderedSame;
+			BOOL samePath = path != nil && [path caseInsensitiveCompare:targetPath] == NSOrderedSame;
 			[existing stopAccessingSecurityScopedResource];
-			if (found)
+			if (!sameName && !samePath)
+				continue;
+			/* A name or path collision blocks any change unless there is
+			 * exactly one visible, exact match. */
+			if (refresh != NULL || !local || ![name isEqualToString:pool] ||
+			    ![path isEqualToString:targetPath] || !finder_item_visible(item)) {
+				blocked = YES;
 				break;
+			}
+			refresh = item;
+			after = i == 0 ? kLSSharedFileListItemBeforeFirst :
+			    (LSSharedFileListItemRef)CFArrayGetValueAtIndex(snapshot, i - 1);
+		}
+		if (!blocked) {
+			IconRef icon = refresh != NULL ? LSSharedFileListItemCopyIconRef(refresh) : NULL;
+			/* The API updates an existing item in place at its assigned
+			 * position. Keep the existing entry if the update fails. */
+			if (matches_mount_point(target, entry) && LSSharedFileListGetSeedValue(list) == seed) {
+				LSSharedFileListItemRef item = LSSharedFileListInsertItemURL(list, after,
+				    (__bridge CFStringRef)pool, icon, (__bridge CFURLRef)target, NULL, NULL);
+				if (item != NULL) {
+					updated = YES;
+					CFRelease(item);
+				}
+			}
+			if (icon != NULL)
+				ReleaseIconRef(icon);
 		}
 		CFRelease(snapshot);
-		/* Inserting an existing URL can move it and change its display name. */
-		if (!found && matches_mount_point(url, entry) && LSSharedFileListGetSeedValue(list) == seed) {
-			LSSharedFileListItemRef item = LSSharedFileListInsertItemURL(list,
-			    kLSSharedFileListItemLast, (__bridge CFStringRef)pool, NULL,
-			    (__bridge CFURLRef)url, NULL, NULL);
-			if (item != NULL)
-				CFRelease(item);
-		}
 	}
 	CFRelease(list);
+	return (updated);
 }
 #pragma clang diagnostic pop
 
@@ -422,6 +460,35 @@ complete_mount_cli(NSURL *path, NSError *error, NSString *pool)
 	if (url != nil && find_mount(url, pool, NULL, &entry) == 0)
 		add_finder_volume(url, pool, &entry);
 	printf("%s\n", path.fileSystemRepresentation);
+	return (0);
+}
+
+static int
+refresh_finder_cli(const char *pool_name, const char *path)
+{
+	if (geteuid() == 0 || geteuid() != getuid()) {
+		fputs("Refresh the Finder location as an ordinary user.\n", stderr);
+		return (1);
+	}
+	NSString *pool = [NSString stringWithUTF8String:pool_name];
+	NSURL *url = path[0] == '/' ? mount_path([NSURL fileURLWithFileSystemRepresentation:path
+	    isDirectory:YES relativeToURL:nil]) : nil;
+	const char *local = url.fileSystemRepresentation;
+	if (!valid_pool(pool) || local == NULL || strcmp(local, path) != 0) {
+		fputs("Expected a pool name and its exact local mount path under /Volumes.\n", stderr);
+		return (1);
+	}
+	struct statfs entry;
+	if (find_mount(url, pool, NULL, &entry) != 0 ||
+	    (strcmp(entry.f_mntfromname, resource_url(pool).absoluteString.UTF8String) != 0 &&
+	    (strcmp(entry.f_fstypename, "zfs") != 0 || strcmp(entry.f_mntfromname, pool.UTF8String) != 0))) {
+		fputs("No matching FSKit pool at the specified mount path.\n", stderr);
+		return (1);
+	}
+	if (!add_finder_volume(url, pool, &entry)) {
+		fputs("Could not refresh the Finder location.\n", stderr);
+		return (1);
+	}
 	return (0);
 }
 
@@ -740,13 +807,18 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 		BOOL isDirectory = NO;
 		if ([files fileExistsAtPath:menu.path isDirectory:&isDirectory] &&
 		    isDirectory && [menu.path isEqualToString:menu.URLByResolvingSymlinksInPath.path]) {
+			NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+			for (NSRunningApplication *application in workspace.runningApplications) {
+				if (!application.terminated &&
+				    [application.bundleURL.URLByResolvingSymlinksInPath.path isEqualToString:menu.path])
+					return;
+			}
 			NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
 			configuration.activates = NO;
 			configuration.addsToRecentItems = NO;
 			configuration.promptsUserIfNeeded = NO;
 			configuration.allowsRunningApplicationSubstitution = NO;
-			[NSWorkspace.sharedWorkspace openApplicationAtURL:menu
-			    configuration:configuration completionHandler:nil];
+			[workspace openApplicationAtURL:menu configuration:configuration completionHandler:nil];
 		}
 	}
 #endif
@@ -1303,7 +1375,9 @@ main(int argc, char *argv[])
 		if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "ro"))) &&
 		    !strcmp(argv[1], "mount"))
 			return (mount_cli(argv[2], argc == 4));
-		fprintf(stderr, "Usage: %s [list | mount zfs://localhost/<pool> [ro]]\n", argv[0]);
+		if (argc == 4 && !strcmp(argv[1], "refresh-finder"))
+			return (refresh_finder_cli(argv[2], argv[3]));
+		fprintf(stderr, "Usage: %s [list | mount zfs://localhost/<pool> [ro] | refresh-finder POOL PATH]\n", argv[0]);
 		return (1);
 	}
 }

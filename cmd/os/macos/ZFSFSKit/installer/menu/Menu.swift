@@ -140,19 +140,58 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "square.and.arrow.down") { [weak self] in try self?.registerPool() }
         add(menu,word("Aktualisieren","Refresh","Actualiser","Actualizar"),"arrow.clockwise") { [weak self] in self?.refresh() }
         menu.addItem(.separator())
-        add(menu,word("OpenZFS öffnen…","Open OpenZFS…","Ouvrir OpenZFS…","Abrir OpenZFS…"),"macwindow") {
-            try Tools.installed.verify()
-            NSWorkspace.shared.openApplication(at: Tools.installed.host, configuration: .init())
+        add(menu,word("OpenZFS öffnen…","Open OpenZFS…","Ouvrir OpenZFS…","Abrir OpenZFS…"),"macwindow") { [weak self] in
+            try self?.openHost()
         }
         add(menu,word("Menü beenden","Quit menu","Quitter le menu","Salir del menú"),"power") {
             NSApp.terminate(nil)
         }
     }
 
+    private func openHost() throws {
+        let tools = Tools.installed
+        try tools.verify()
+        let workspace = NSWorkspace.shared
+        let host = workspace.runningApplications.first {
+            !$0.isTerminated && $0.bundleURL?.resolvingSymlinksInPath().path == tools.host.path
+        }
+        // Check the mount table again when the action is invoked. The menu
+        // snapshot can predate a mount or an in-progress authorization.
+        let mounts = try? Mounted.all()
+        let busy = catalog == nil || failure != nil || catalog?.rows.contains(where: {
+            $0.activity?.active == true ||
+            (try? Catalog.read(Catalog.statusFile($0.pool), as: Activity.self))?.active == true
+        }) == true
+        switch HostAction.choose(running: host != nil, mounted: mounts.map { !$0.isEmpty }, busy: busy) {
+        case .activate:
+            // Opening the URL of an already running host can cause PlugInKit
+            // to terminate the very extension that services its volumes.
+            if let host {
+                NSApp.yieldActivation(to: host)
+                if host.activate(from: .current, options: [.activateAllWindows]) { return }
+            }
+        case .launch:
+            let config = NSWorkspace.OpenConfiguration()
+            config.allowsRunningApplicationSubstitution = false
+            workspace.openApplication(at: tools.host, configuration: config)
+            return
+        case .overview:
+            break
+        }
+        let volumes = (mounts ?? []).map { "\($0.pool)   ·   \($0.path)" }
+        let hint = word("Verwalte deine Pools über das Menüleistensymbol. Das App-Fenster kannst du nach dem Auswerfen öffnen.",
+                        "Manage pools from the menu bar. You can open the app window after ejecting the volumes.",
+                        "Gérez les pools depuis la barre des menus. Vous pourrez ouvrir la fenêtre après l’éjection des volumes.",
+                        "Gestiona los pools desde la barra de menús. Podrás abrir la ventana tras expulsar los volúmenes.")
+        show("OpenZFS FSKit", (volumes + [hint]).joined(separator: "\n\n"))
+    }
+
     private func populate(_ sub: NSMenu, _ row: Row, _ pending: Pending?) {
         let name = row.pool
         if let volume = row.mount {
             add(sub,word("Im Finder öffnen","Open in Finder","Afficher dans le Finder","Abrir en Finder"),"folder") {
+                try Tools.installed.verify()
+                Tools.installed.refreshFinder(volume)
                 guard try Mounted.all().contains(volume) else { throw PoolFailure("Mount changed") }
                 NSWorkspace.shared.open(URL(fileURLWithPath: volume.path))
             }

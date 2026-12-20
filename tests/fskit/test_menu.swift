@@ -178,6 +178,24 @@ private func testRows(_ record: PoolRecord) throws {
                 "read the latest health correctly attributed to the pool")
 }
 
+private func testHostAction() throws {
+    let cases: [(mounted: Bool?, busy: Bool, stopped: HostAction)] = [
+        (false, false, .launch),
+        (false, true, .overview),
+        (true, false, .overview),
+        (true, true, .overview),
+        (nil, false, .overview),
+        (nil, true, .overview),
+    ]
+    for (mounted, busy, stopped) in cases {
+        let state = "mounted=\(String(describing: mounted)), busy=\(busy)"
+        try require(HostAction.choose(running: true, mounted: mounted, busy: busy) == .activate,
+                    "activate an already running host (\(state))")
+        try require(HostAction.choose(running: false, mounted: mounted, busy: busy) == stopped,
+                    "choose \(stopped) when the host is stopped (\(state))")
+    }
+}
+
 private func testRequests() throws {
     let ordered = [members[2], members[0], members[3], members[1]]
     let old = members[2]
@@ -262,6 +280,7 @@ struct MenuTests {
         let record = try testRecord()
         try testInventory()
         try testRows(record)
+        try testHostAction()
         try testRequests()
         print("FSKit menu state and request tests passed.")
     }

@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (build 2416) runs on Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (build 2418) runs on Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -16,11 +16,17 @@ backups and use disposable data for testing.
 3. Export an existing pool on its original Mac before moving the SSDs. Open the
    OpenZFS menu bar icon, choose **Register existing pool…**, select your private
    `pool.json`, and wait for registration to finish. Select the pool and choose **Mount…**.
-   The volume appears in Finder under **Locations**. If it is missing there, use
-   **Open in Finder** or enter the path shown in Terminal with Command-Shift-G.
+   The volume appears in Finder under **Locations**. **Open in Finder** also
+   refreshes the sidebar entry for the current mount. If necessary, enter the path
+   shown in Terminal with Command-Shift-G.
 4. Keep the Terminal window opened by the menu running through authorization and
    completion. For a menu-started mount, eject in Finder to end the session and
    export automatically. Disconnect the enclosure after Terminal confirms export.
+
+Use the menu bar while connected. **Open OpenZFS…** brings the running app
+forward. If the app has quit, the menu can display the mounted volumes
+without asking Launch Services to register the app again. This avoids
+interrupting the filesystem extension. Eject before updating the software.
 
 The menu also provides status, scrub, root dataset snapshots, pool creation and
 destruction, and replacement of one failed SSD. Eject and wait for export before

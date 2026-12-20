@@ -59,6 +59,13 @@ struct Tools: Sendable {
         guard result.status == 0 else { throw PoolFailure("zfs-fskit (\(result.status))") }
         return result.output
     }
+
+    // Finder may still be reconciling its sidebar when FSKit reports
+    // completion. A failed refresh must never tear down a working mount.
+    func refreshFinder(_ volume: Mounted) {
+        guard (try? Mounted.all().contains(volume)) == true else { return }
+        _ = try? capture(activator, ["refresh-finder", volume.pool, volume.path])
+    }
 }
 
 struct Pending: Decodable, Sendable {
@@ -226,11 +233,17 @@ struct Session {
                        "Gardez le Terminal ouvert. Éjectez le volume et attendez la fin de l’export.",
                        "Mantén Terminal abierto. Expulsa y espera a que termine la exportación."), path)
             _ = try? capture(URL(fileURLWithPath:"/usr/bin/open"), [volume.path])
+            let refreshAfter = ProcessInfo.processInfo.systemUptime + 3
+            var refreshed = false
             var lastSize: off_t = 0, lastUpdate = Date.distantPast
             var lastReport = Date.distantPast
             while service.isRunning {
                 guard let mounts = try? Mounted.all() else { Thread.sleep(forTimeInterval: 1); continue }
                 if !mounts.contains(where: { $0.id == volume.id || $0.pool == pool }) { break }
+                if !refreshed && ProcessInfo.processInfo.systemUptime >= refreshAfter {
+                    refreshed = true
+                    tools.refreshFinder(volume)
+                }
                 var statbuf = stat()
                 if fstat(fd, &statbuf) == 0, statbuf.st_size > lastSize {
                     lastSize = statbuf.st_size

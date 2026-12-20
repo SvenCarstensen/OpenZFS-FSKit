@@ -134,6 +134,17 @@ struct Inventory {
     }
 }
 
+// Reopening the host by URL can replace its Launch Services registration.
+// PlugInKit then terminates the extension even if it is serving a volume.
+enum HostAction: Equatable {
+    case activate, overview, launch
+
+    static func choose(running: Bool, mounted: Bool?, busy: Bool) -> HostAction {
+        if running { return .activate }
+        return mounted == false && !busy ? .launch : .overview
+    }
+}
+
 struct Mounted: Equatable, Sendable {
     let pool: String
     let path: String

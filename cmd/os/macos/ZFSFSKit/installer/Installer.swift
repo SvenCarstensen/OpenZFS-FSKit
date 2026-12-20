@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: CDDL-1.0
 
 import AppKit
+import Darwin
 import SwiftUI
 
 @main
@@ -319,6 +320,8 @@ private struct InstallerView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var copied = false
     @State private var launchFailed = false
+    @State private var launchNotice: String?
+    @State private var isLaunchingHost = false
 
     private var palette: InstallerPalette { InstallerPalette(dark: colorScheme == .dark) }
 
@@ -357,7 +360,7 @@ private struct InstallerView: View {
         .alert(t(.cannotOpen), isPresented: $launchFailed) {
             Button(t(.ok), role: .cancel) {}
         } message: {
-            Text(t(.cannotOpenDetail))
+            if let launchNotice { Text(launchNotice) }
         }
     }
 
@@ -655,6 +658,74 @@ private struct InstallerView: View {
         }
     }
 
+    private func openInstalledHost() async {
+        guard !isLaunchingHost else { return }
+        isLaunchingHost = true
+        launchNotice = nil
+        defer { isLaunchingHost = false }
+
+        let host = InstallEngine.destination
+        guard host.path == host.resolvingSymlinksInPath().path,
+              let bundle = Bundle(url: host), let identifier = bundle.bundleIdentifier,
+              let executable = bundle.executableURL,
+              executable.path == executable.resolvingSymlinksInPath().path else {
+            launchFailed = true
+            return
+        }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+            .filter { !$0.isTerminated }
+        if let app = running.first(where: {
+            $0.bundleURL?.resolvingSymlinksInPath().path == host.path &&
+                $0.executableURL?.resolvingSymlinksInPath().path == executable.path
+        }) {
+            NSApplication.shared.yieldActivation(to: app)
+            launchFailed = !app.activate(from: .current, options: [])
+            return
+        }
+        guard running.isEmpty, Self.mountTableIsClear() else {
+            switch model.language {
+            case .de:
+                launchNotice = "Wirf aktive ZFS-Volumes aus, warte auf den Export und beende gegebenenfalls andere OpenZFS-Kopien. Versuche es dann erneut."
+            case .en:
+                launchNotice = "Eject active ZFS volumes, wait for export, and quit any other OpenZFS copies before trying again."
+            case .fr:
+                launchNotice = "Éjectez les volumes ZFS actifs, attendez la fin de l’export et quittez les autres copies d’OpenZFS avant de réessayer."
+            case .es:
+                launchNotice = "Expulsa los volúmenes ZFS activos, espera a que se exporten y cierra las demás copias de OpenZFS antes de volver a intentarlo."
+            }
+            launchFailed = true
+            return
+        }
+
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.allowsRunningApplicationSubstitution = false
+        configuration.addsToRecentItems = false
+        configuration.promptsUserIfNeeded = false
+        do {
+            let app = try await NSWorkspace.shared.openApplication(at: host, configuration: configuration)
+            launchFailed = app.isTerminated
+        } catch { launchFailed = true }
+    }
+
+    private static func mountTableIsClear() -> Bool {
+        var entries: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo_r_np(&entries, MNT_NOWAIT)
+        defer { free(entries) }
+        guard count > 0, let entries else { return false }
+
+        func field<T>(_ value: T) -> String? {
+            withUnsafeBytes(of: value) { bytes in
+                guard let end = bytes.firstIndex(of: 0) else { return nil }
+                return String(bytes: bytes[..<end], encoding: .utf8)
+            }
+        }
+        return UnsafeBufferPointer(start: entries, count: Int(count)).allSatisfy { entry in
+            guard let type = field(entry.f_fstypename), !type.isEmpty,
+                  let source = field(entry.f_mntfromname), !source.isEmpty else { return false }
+            return type.lowercased() != "zfs" && !source.lowercased().hasPrefix("zfs:")
+        }
+    }
+
     private var footer: some View {
         VStack(spacing: 0) {
             Rectangle().fill(palette.rule).frame(height: 1)
@@ -672,14 +743,14 @@ private struct InstallerView: View {
                 if model.canAdvance || model.isChecking {
                     Button(t(model.primaryTitle)) {
                         if model.step == .complete {
-                            launchFailed = !NSWorkspace.shared.open(InstallEngine.destination)
+                            Task { await openInstalledHost() }
                         } else {
                             model.advance()
                         }
                     }
                     .buttonStyle(InstallerPrimaryButton(palette: palette))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(model.isChecking)
+                    .disabled(model.isChecking || isLaunchingHost)
                 }
             }
             .controlSize(.large)
