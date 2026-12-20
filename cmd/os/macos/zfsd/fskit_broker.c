@@ -23,6 +23,14 @@ usage(void)
 	errx(2, "usage: zfs-fskit-disks [--virtual] [--confirm-destroy] "
 	    "[--socket PATH] create|status|serve|serve-ro|scrub|snapshot "
 	    "POOL UUID1 UUID2 UUID3 UUID4 [SNAP]\n"
+	    "       zfs-fskit-disks [--virtual] plan-rebuild "
+	    "POOL UUID1 UUID2 UUID3 UUID4 SLOT OLD_UUID "
+	    "EXPECTED_GUID MINIMUM_BYTES\n"
+	    "       zfs-fskit-disks [--virtual] --confirm-replace rebuild "
+	    "POOL UUID1 UUID2 UUID3 UUID4 SLOT OLD_UUID "
+	    "EXPECTED_GUID MINIMUM_BYTES\n"
+	    "       zfs-fskit-disks [--virtual] --confirm-destroy-pool destroy "
+	    "POOL UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID\n"
 	    "For status and serve-ro, replace one missing member UUID with -.");
 }
 
@@ -65,15 +73,22 @@ int
 main(int argc, char **argv)
 {
 	uid_t uid = caller();
-	bool image = false, confirm = false;
+	bool image = false, confirm_destroy = false, confirm_replace = false;
+	bool confirm_destroy_pool = false;
 	char *socket = NULL;
 	int pos = 1;
-	if (pos < argc && !strcmp(argv[pos], "--virtual")) {
+	if (pos < argc && strcmp(argv[pos], "--virtual") == 0) {
 		image = true;
 		pos++;
 	}
-	if (pos < argc && !strcmp(argv[pos], "--confirm-destroy")) {
-		confirm = true;
+	if (pos < argc && strcmp(argv[pos], "--confirm-destroy") == 0) {
+		confirm_destroy = true;
+		pos++;
+	} else if (pos < argc && strcmp(argv[pos], "--confirm-replace") == 0) {
+		confirm_replace = true;
+		pos++;
+	} else if (pos < argc && strcmp(argv[pos], "--confirm-destroy-pool") == 0) {
+		confirm_destroy_pool = true;
 		pos++;
 	}
 	if (pos + 1 < argc && !strcmp(argv[pos], "--socket")) {
@@ -83,16 +98,42 @@ main(int argc, char **argv)
 	if (pos + 6 > argc)
 		usage();
 	char *op = argv[pos], *pool = argv[pos + 1], **refs = argv + pos + 2;
-	bool create = !strcmp(op, "create");
-	bool snapshot = !strcmp(op, "snapshot");
-	bool serving = !strcmp(op, "serve") || !strcmp(op, "serve-ro");
-	bool readonly = !strcmp(op, "status") || !strcmp(op, "serve-ro");
-	if (argc != pos + 6 + snapshot || create != confirm ||
+	bool create = strcmp(op, "create") == 0;
+	bool snapshot = strcmp(op, "snapshot") == 0;
+	bool rebuild = strcmp(op, "rebuild") == 0;
+	bool plan = strcmp(op, "plan-rebuild") == 0;
+	bool destroy = strcmp(op, "destroy") == 0;
+	bool serve_readonly = strcmp(op, "serve-ro") == 0;
+	bool serving = strcmp(op, "serve") == 0 || serve_readonly;
+	bool readonly = plan || strcmp(op, "status") == 0 || serve_readonly;
+	int extras = rebuild || plan ? 4 : snapshot || destroy;
+	if (argc != pos + 6 + extras ||
+	    create != confirm_destroy || rebuild != confirm_replace ||
+	    destroy != confirm_destroy_pool ||
 	    (socket && (!serving || *socket != '/')) ||
-	    (!create && !snapshot && !serving && !readonly && strcmp(op, "scrub")))
+	    (!create && !destroy && !snapshot && !rebuild && !serving &&
+	    !readonly && strcmp(op, "scrub")))
 		usage();
+	fskit_rebuild_t replacement;
+	const unsigned char *absent = NULL;
+	if (rebuild || plan) {
+		if (fskit_disk_parse_rebuild(pool, refs + FSKIT_DISKS,
+		    &replacement))
+			usage();
+		absent = replacement.old_uuid;
+	}
+	uint64_t destroy_guid;
+	if (destroy && fskit_disk_parse_pool_guid(pool, refs[4], &destroy_guid))
+		usage();
+	if (rebuild || destroy) {
+		int rc = fskit_disk_protect_write();
+		if (rc)
+			errc(1, rc, "protect %s from interruption", op);
+	}
 	fskit_disk_t before[FSKIT_DISKS], after[FSKIT_DISKS];
-	int rc = fskit_disk_resolve(refs, image, false, readonly, before);
+	int rc = fskit_disk_resolve(refs, image, false, readonly, absent, before);
+	if (absent && rc == EBUSY)
+		errx(1, "the old partition UUID is still present in the IORegistry");
 	if (rc)
 		errc(1, rc, "cannot select the requested idle, distinct ZFS partitions");
 	char inherited[FSKIT_DISKS][24];
@@ -111,7 +152,9 @@ main(int argc, char **argv)
 		snprintf(inherited[i], sizeof (inherited[i]), "%d", before[i].fd);
 	}
 	drop_privileges(uid);
-	rc = fskit_disk_resolve(refs, image, true, readonly, after);
+	rc = fskit_disk_resolve(refs, image, true, readonly, absent, after);
+	if (absent && rc == EBUSY)
+		errx(1, "the old partition UUID appeared in the IORegistry");
 	if (rc)
 		errc(1, rc, "selection changed after opening");
 	for (int i = 0; i < FSKIT_DISKS; i++)
@@ -135,10 +178,17 @@ main(int argc, char **argv)
 			usage();
 		env[1] = endpoint;
 	}
+	char *service_op = create ? "create-confirmed" : op;
+	if (rebuild)
+		service_op = "rebuild-confirmed";
+	if (destroy)
+		service_op = "destroy-confirmed";
 	char *args[] = {path, image ? "--virtual-fds" : "--disk-fds",
-	    create ? "create-confirmed" : op, pool,
+	    service_op, pool,
 	    refs[0], refs[1], refs[2], refs[3], inherited[0], inherited[1],
-	    inherited[2], inherited[3], snapshot ? refs[4] : NULL, NULL};
+	    inherited[2], inherited[3], extras ? refs[4] : NULL,
+	    absent ? refs[5] : NULL, absent ? refs[6] : NULL,
+	    absent ? refs[7] : NULL, NULL};
 	execve(path, args, env);
 	err(1, "start unprivileged pool service");
 }

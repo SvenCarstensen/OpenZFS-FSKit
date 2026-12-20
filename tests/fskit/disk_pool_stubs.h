@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #define	FSKIT_TEST_DISKS		4
+#define	FSKIT_TEST_DISK_FIXTURES	(FSKIT_TEST_DISKS + 1)
 #define	FSKIT_TEST_SECTOR_BYTES	4096
 
 /* Register freshly created regular files before initializing libzpool. */
@@ -14,5 +15,6 @@ const char *fskit_test_disk_path(size_t slot);
 void fskit_test_disk_renumber(void);
 uint64_t fskit_test_disk_write_requests(void);
 uint64_t fskit_test_disk_read_requests(size_t slot);
+void fskit_test_disk_dirty_at_flush(size_t slot);
 
 #endif

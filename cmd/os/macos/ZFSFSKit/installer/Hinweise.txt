@@ -1,76 +1,98 @@
 OpenZFS FSKit für Apple Silicon · macOS 27 oder neuer
 
-Installieren
+Installation
 
-1. Sichere wichtige Daten auf einem unabhängigen Datenträger. Wirf ein
-   bereits eingehängtes FSKit-Volume regulär aus und warte auf den Export.
-2. Öffne „OpenZFS Installer.app“ aus dem Disk-Image oder dem entpackten
-   Archiv. Wähle die App allein oder
-   zusätzlich die Kommandozeilenwerkzeuge. Für die folgenden Schritte im
-   Terminal brauchst du diese Werkzeuge.
-3. Öffne die installierte App „OpenZFS FSKit“. Wähle „File System Extension
-   Settings…“ und aktiviere „OpenZFS Filesystem Extension“. Die Einstellung
-   findest du auch unter Systemeinstellungen → Allgemein → Anmeldeobjekte
-   & Erweiterungen → Nach Kategorie → Dateisystemerweiterungen.
-4. Öffne ein neues Terminal. Mit der optionalen PATH-Auswahl genügt
-   zfs-fskit. Der vollständige Pfad funktioniert auch ohne diese Auswahl.
+Öffne „OpenZFS Installer.app“ aus dem Disk-Image oder dem entpackten Archiv.
+Das Menüleistensymbol gehört zur App. Die Kommandozeilenwerkzeuge sind optional.
+
+Öffne die installierte App „OpenZFS FSKit“. Wähle „File System Extension Settings…“
+und aktiviere „OpenZFS Filesystem Extension“. Die Einstellung findest du auch unter
+Systemeinstellungen → Allgemein → Anmeldeobjekte & Erweiterungen → Nach Kategorie →
+Dateisystemerweiterungen. Fehlt das Menüleistensymbol, öffne die installierte App erneut.
+
+Pool übernehmen und verbinden
+
+1. Exportiere den Pool am bisherigen Mac vollständig und verbinde die vier SSDs mit
+   dem Ziel-Mac. Falls macOS zum Initialisieren auffordert, wähle „Ignorieren“.
+2. Kopiere deine private pool.json auf den Ziel-Mac. Beim bisherigen Mac steht sie
+   unter ~/Library/Application Support/OpenZFS-FSKit/POOL/pool.json. POOL ist der Poolname.
+   Wähle im OpenZFS-Menüleistensymbol „Pool übernehmen…“, dann die Datei und „Übernehmen“.
+3. Warte auf den erfolgreichen Abschluss der Übernahme. Wähle den Pool im Menü und
+   „Verbinden…“. Das Volume erscheint im Finder unter „Orte“. Du kannst es auch über
+   „Im Finder öffnen“ oder mit Cmd-Umschalt-G und dem in Terminal angezeigten Pfad öffnen.
+
+Für die Übernahme, das Verbinden und die Wartung öffnet sich Terminal. Bestätige bei
+Bedarf die lokale Adminabfrage und lass das Fenster bis zum erfolgreichen Abschluss
+offen. Bei einer Verbindung bleibt es bis zum Export geöffnet.
+
+Schließe offene Dateien und wirf das Volume im Finder oder über „Auswerfen…“ im
+Poolmenü aus. Bei einer vom Menü gestarteten Verbindung endet die Sitzung automatisch
+und der Pool wird exportiert. Trenne das Gehäuse erst, wenn Terminal den erfolgreichen
+Export meldet. Wirf ein anderes aktives ZFS-Volume vor dem Verbinden aus.
+
+Wartung und Ersatz-SSD
+
+Ein roter Punkt am Menüleistensymbol weist auf einen Prüfbedarf hin. Sieh im Poolmenü
+unter „Details und Laufwerke…“ nach. Wirf das Volume vor der Wartung aus und warte auf
+den Export. Das Menü bietet Statusprüfung, Scrub und Snapshots des Wurzel-Datasets.
+
+Für den Austausch brauchst du ein aktuelles, unabhängiges Backup. Schalte das
+TerraMaster-Gehäuse vor dem Wechsel aus. Ersetze genau die ausgefallene SSD und lass
+sie getrennt. Die Ersatz-SSD braucht eine leere GPT-Partition vom Typ ZFS, mindestens
+so groß wie die alte. Wähle „Ersatz-SSD wiederaufbauen…“, dann die Ersatzpartition.
+„Nur prüfen“ liest die Geräte. „Wiederaufbauen…“ startet nach Bestätigung mit dem
+Poolnamen den Wiederaufbau und den anschließenden Scrub. Lass Gehäuse, Mac und
+Terminal bis zum erfolgreichen Abschluss in Betrieb.
+
+Bleibt ein erfolgreicher Austausch als „Austausch offen“ markiert, wähle
+„Wiederaufbau abschließen…“. Das prüft den Pool lesend und übernimmt die neue Belegung
+erst nach der Bestätigung, dass der Pool gesund und der Scrub fehlerfrei beendet ist.
+Nach einem Strom- oder Prozessausfall wird der Wiederaufbau nicht automatisch fortgesetzt.
+Lass bei fehlgeschlagener Prüfung die SSDs angeschlossen und kläre den Zustand vor
+weiteren Schreibzugriffen.
+
+„RAIDZ1-Pool anlegen…“ verwendet vier freie, vorbereitete GPT-ZFS-Partitionen.
+„Pool löschen…“ erfordert vier gesunde Mitglieder sowie einen ausgehängten und exportierten
+Pool. Die Aktion löscht alle Daten und Snapshots im Pool. Gib zur Bestätigung den Poolnamen ein.
+
+Optional im Terminal
+
+Die folgenden Aufrufe verwenden den vollständigen Pfad und funktionieren mit installierten
+Kommandozeilenwerkzeugen auch ohne PATH-Anpassung. Ersetze POOL und die UUIDs durch deine Werte.
 
     ~/.local/bin/zfs-fskit --help
-
-Vorhandenen Pool übernehmen und einhängen
-
-Exportiere den Pool am bisherigen Mac vollständig, bevor du die vier SSDs
-mit dem Ziel-Mac verbindest. Falls macOS zum Initialisieren auffordert,
-wähle „Ignorieren“. Kopiere deine private pool.json vom bisherigen Mac
-zum Beispiel in den Ordner Downloads deines Benutzerkontos auf dem Ziel-Mac.
-Für einen registrierten Pool findest du sie am bisherigen Mac unter
-~/Library/Application Support/OpenZFS-FSKit/TerraMas/pool.json.
-
     ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
+    ~/.local/bin/zfs-fskit register POOL UUID1 UUID2 UUID3 UUID4
+    ~/.local/bin/zfs-fskit mount-instructions POOL
 
-Der Befehl überprüft Pool-GUID und Partitionsgrößen lesend und legt eine
-neue private Registrierung an. Falls du keine pool.json hast, verwende
-stattdessen die vier GPT-Partitions-UUIDs in der bisherigen Slotreihenfolge.
+Ohne pool.json kannst du mit „register“ die vier GPT-Partitions-UUIDs in Slotreihenfolge
+angeben. Für eine manuelle Sitzung prüfe den Pool mit „~/.local/bin/zfs-fskit zpool status POOL“
+und führe den angezeigten „serve“-Aufruf im selben Terminal aus. Warte auf „Serving zfs://localhost/POOL“ und führe den angezeigten
+Mount-Befehl in einem zweiten Terminal als normaler Benutzer aus. Für Lesezugriff
+verwende „serve-ro“ und ergänze „ro“ am Ende des Mount-Befehls. Wirf das Volume im Finder
+aus, drücke im ersten Terminal Ctrl-C und warte auf den Export. Prüfe direkt danach
+mit „echo $?“ den Exitstatus. Trenne das Gehäuse erst nach Status 0.
 
-    ~/.local/bin/zfs-fskit register TerraMas UUID1 UUID2 UUID3 UUID4
+    ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID
+    ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --confirm-replace
+    ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --finalize
+    ~/.local/bin/zfs-fskit zpool create POOL UUID1 UUID2 UUID3 UUID4 --confirm-create
+    ~/.local/bin/zfs-fskit inspect POOL
+    ~/.local/bin/zfs-fskit zpool destroy POOL --confirm-destroy-pool EXPECTED_GUID
 
-Ersetze TerraMas in den Beispielen durch deinen Poolnamen. Sobald der Pool
-auf diesem Mac registriert ist, rufe die Einhängeanleitung auf.
-
-    ~/.local/bin/zfs-fskit mount-instructions TerraMas
-
-1. Prüfe den Pool mit ~/.local/bin/zfs-fskit zpool status TerraMas.
-2. Führe im selben Terminal die ausgegebene sudo-Zeile mit serve aus.
-   Bestätige bei Bedarf die macOS-Adminabfrage. Lasse das Terminal offen.
-3. Warte auf „Serving zfs://localhost/TerraMas“. Führe die ausgegebene
-   Zeile mit mount in einem zweiten Terminal als normaler Benutzer aus.
-   Das Volume erscheint im Finder unter „Orte“. Falls es dort fehlt, öffne
-   den ausgegebenen Einhängepfad mit Cmd-Umschalt-G.
-   Für Lesezugriff verwende serve-ro und ergänze ro am Ende der mount-Zeile.
-
-Auswerfen und exportieren
-
-Schließe offene Dateien und wirf das Volume im Finder aus. Sobald es
-wirklich ausgehängt ist, drücke im ersten Terminal Ctrl-C und warte, bis
-sich der Pool-Dienst beendet. Prüfe direkt danach mit echo $? den
-Exitstatus. Trenne das Gehäuse erst nach Status 0. Bleibt das Volume
-aktiv oder meldet der Dienst einen Fehler, lasse die SSDs angeschlossen.
+Der erste „replace“-Aufruf prüft lesend, der zweite startet den Wiederaufbau und „--finalize“
+prüft die Fertigstellung eines offenen Austauschs. „inspect“ zeigt die lokale Registrierung
+und unter „guid“ den Wert für EXPECTED_GUID.
 
 Grenzen
 
-Diese experimentelle Version unterstützt nur RAIDZ1-Pools dieses Projekts.
-Ein physischer Pool braucht vier geeignete SSDs im unterstützten
-TerraMaster-Gehäuse. Bei einem
-fehlenden Mitglied unterstützt der direkte Broker nur status und serve-ro.
-Der Austausch einer ausgefallenen physischen SSD steht noch aus. RAIDZ1
-ersetzt kein Backup. Die Kurzbefehle zpool und zfs bieten den Umfang aus
-zfs-fskit --help. Bei eingehängten Pools zeigt status nur die Einhängung an.
-Für einen Scrub oder einen Snapshot des Wurzel-Datasets muss das Volume
-ausgehängt und der Pool-Dienst beendet sein. Ein ZFS-Befehl, der früher im
-PATH steht, hat beim Aufruf über seinen Namen Vorrang.
+Diese experimentelle Version unterstützt RAIDZ1-Pools dieses Projekts mit geeigneten SSDs
+im unterstützten TerraMaster-Gehäuse. Der Wiederaufbau unterstützt ein fehlendes Mitglied.
+RAIDZ1 ersetzt kein Backup. Ohne bestätigte Gesundheit zeigt „zpool status“ bei einem
+verbundenen Pool nur die Einhängung an. Die CLI unterstützt die Befehle aus ihrer Hilfe.
 
 Entwicklungsvariante (Development)
-Der Ziel-Mac muss in allen drei eingebetteten Apple-Development-Profilen
-berechtigt sein (App, Dateisystemerweiterung und Pool-Dienst).
+Der Ziel-Mac muss in allen drei eingebetteten Apple-Development-Profilen für App,
+Dateisystemerweiterung und Pool-Dienst berechtigt sein.
 
 Lizenztexte findest du im App-Paket unter Contents/Resources/Licenses.

@@ -1,71 +1,64 @@
-# Direkte GPT-Partitionen für den FSKit-Testpool
+# Direct GPT partitions for the FSKit test pool
 
-`scripts/fskit-disks.py` wählt vier vorbereitete und ungemountete
-GPT-Partitionen für den RAIDZ1-Testpool. ZFS schreibt direkt in diese
-Partitionen. Die GPT-Partitionierung ist ein separater Vorbereitungsschritt.
-Verwende vier entbehrliche Testpartitionen.
+`scripts/fskit-disks.py` selects four prepared, unmounted GPT partitions
+for a RAIDZ1 test pool. ZFS writes directly to those partitions. Prepare
+the GPT partitions separately and use disposable test data.
 
-## Auswahl
+## Device selection
 
-- Baue auf macOS zuerst `zfs-fskit-disks` und `zfs-fskit-pool` gemäß der
-  [Projektanleitung](../../README.md). Starte das Skript mit einem normalen
-  Benutzerkonto.
-- Jede Partition liegt auf einer eigenen externen USB-SSD, die macOS als
-  `TerraMas TDAS Media`, `TDAS` und `SolidState` meldet. Bei unterstütztem
-  SMART muss macOS den Zustand als `Verified` melden.
-- Der GPT-Typ jeder Partition lautet
-  `6A898CC3-1DD2-11B2-99A6-080020736631`. Die Partition muss mindestens
-  64 MiB groß und ihre Größe ein Vielfaches von 4 KiB sein. Pro SSD ist
-  eine zusätzliche, ungemountete EFI-Partition zulässig. System- und
-  Entwicklungslaufwerke, APFS-Stores und belegte Partitionen sind
-  ausgeschlossen.
-- Gib die vier eindeutigen **GPT-Partitions-UUIDs** aus dem Feld `DiskUUID`
-  von `diskutil info -plist` in der gewünschten Reihenfolge an. `plan`
-  prüft die Auswahl für einen Schreibbetrieb und zeigt UUID, BSD-Gerät und
-  Kapazität an. Es führt ausschließlich Inventarabfragen aus. Speichere die
-  Reihenfolge der UUIDs außerhalb des Pools, da sich die BSD-Gerätenamen
-  nach dem Neuanschluss ändern können.
+- Build `zfs-fskit-disks` and `zfs-fskit-pool` on macOS using the
+  [project instructions](../../README.md). Run the script as an ordinary user.
+- Use one partition per external USB SSD. macOS must report `TerraMas TDAS
+  Media`, `TDAS` and `SolidState`. A drive that reports a SMART result must
+  report `Verified`.
+- Use GPT type `6A898CC3-1DD2-11B2-99A6-080020736631`. Each partition must
+  be at least 64 MiB with a size that is a multiple of 4 KiB. Each SSD may
+  also have one unmounted EFI partition. System drives, `Entwicklung`, APFS
+  stores and mounted or otherwise occupied partitions are ineligible.
+- Use the four distinct **GPT partition UUIDs** from the `DiskUUID` field
+  in `diskutil info -plist`. The script's `plan` checks eligibility for
+  writable use and reports each UUID, BSD device and capacity. It only
+  queries the inventory. Record the UUIDs and their order outside the pool.
+  BSD device names can change when a drive is reconnected.
 
-## Pool anlegen und betreiben
+## Create and use a test pool
 
-Ersetze `UUID1` bis `UUID4` durch die vier geprüften GPT-Partitions-UUIDs.
-`create --confirm-destroy` autorisiert das Initialisieren dieser vier
-Partitionen und kann vorhandene Daten darin überschreiben. Bei physischen
-SSDs startet das Skript den Gerätebroker über `/usr/bin/sudo`. Eine
-etwaige Passwortabfrage erscheint direkt im Terminal. Der Broker öffnet
-die ausgewählten Geräte exklusiv und gibt erhöhte Rechte vor dem Start
-des Pooldiensts ab.
+Substitute the four validated GPT partition UUIDs for `UUID1` through
+`UUID4`. `create --confirm-destroy` authorizes writes to initialize those
+partitions. The service first checks that the label and header areas are
+zeroed. On physical SSDs the script starts the device broker through
+`/usr/bin/sudo`, which can prompt in Terminal. The broker opens the selected
+partitions exclusively and drops elevated privileges before launching the
+pool service. The service obtains Disk Arbitration claims and verifies the
+open devices against the current inventory.
 
 ```sh
 set -- UUID1 UUID2 UUID3 UUID4
 ./scripts/fskit-disks.py plan tdas_lab "$@"
 ./scripts/fskit-disks.py create tdas_lab "$@" --confirm-destroy
 ./scripts/fskit-disks.py status tdas_lab "$@"
-./scripts/fskit-disks.py snapshot tdas_lab "$@" vor-test
+./scripts/fskit-disks.py snapshot tdas_lab "$@" before-test
 ./scripts/fskit-disks.py scrub tdas_lab "$@"
 ./scripts/fskit-disks.py serve-ro tdas_lab "$@"
 ```
 
-`status` und `serve-ro` öffnen die Partitionen im Lesemodus. `serve`
-erlaubt Schreibzugriffe. Der Dienst läuft im Vordergrund. Beende ihn mit
-`Ctrl-C`, bevor du einen weiteren Poolbefehl ausführst.
+`status` and `serve-ro` open the partitions read-only. `serve` allows
+writes and runs in the foreground. Stop the foreground service with
+`Ctrl-C` and wait for export before running another pool command.
 
-Fehlt bei einem bestehenden Pool genau ein Mitglied, kannst du mit
-`status` den Zustand prüfen und über `serve-ro` lesend auf die Daten
-zugreifen. Setze `-` an die ursprüngliche Position der fehlenden
-Partition und gib die drei übrigen GPT-Partitions-UUIDs in ihren
-ursprünglichen Positionen an. Jeder andere Befehl erfordert vier
-verfügbare Mitglieder. Das Beispiel lässt Mitglied 2 aus.
+If exactly one member of an exported pool is missing, use `status` to
+inspect the pool or `serve-ro` to read its data. Supply a single `-` for
+the missing partition and keep the three remaining UUIDs in their original
+positions. The normal writable import requires all four members.
 
 ```sh
 ./scripts/fskit-disks.py status tdas_lab UUID1 - UUID3 UUID4
 ./scripts/fskit-disks.py serve-ro tdas_lab UUID1 - UUID3 UUID4
 ```
 
-Für den Zugriff mit `zfs-fskit-files` können `serve` und `serve-ro` einen
-lokalen Unix-Socket öffnen. Der kanonische absolute Pfad darf höchstens
-103 Byte lang sein. Sein übergeordnetes Verzeichnis muss existieren, dir
-gehören und Modus `0700` haben. Wähle einen freien Socketnamen.
+`serve` and `serve-ro` can expose a local Unix socket to `zfs-fskit-files`.
+Use a free canonical absolute socket path of at most 103 bytes. The parent
+directory must already exist, belong to the current user and have mode `0700`.
 
 ```sh
 socket_dir=$(mktemp -d /private/tmp/fskit.XXXXXX)
@@ -73,31 +66,114 @@ printf '%s\n' "$socket_dir/s"
 ./scripts/fskit-disks.py serve tdas_lab "$@" --socket "$socket_dir/s"
 ```
 
-Setze im zweiten Terminal `ZFS_FSKIT_SOCKET` für `zfs-fskit-files` auf
-den ausgegebenen Pfad.
+Set `ZFS_FSKIT_SOCKET` to the printed path in the second Terminal window
+before running `zfs-fskit-files`.
 
-## Virtueller Testbetrieb
+## Rebuild on a replacement SSD
 
-Setze `--virtual` vor den Befehl für getrennte HDI-Testimages mit
-passenden GPT-Partitionen. Für den Lesezugriff mit einem ausdrücklich
-fehlenden Mitglied genügen drei Images. Die Images müssen als lokale
-reguläre Dateien vorliegen und mit `hdiutil attach -nomount` verbunden sein.
-Die Auswahl gleicht die GPT- und Geräteinformationen aus `diskutil` mit der
-Zuordnung in `hdiutil` ab. Der Gerätebroker läuft standardmäßig mit deiner
-normalen Benutzerkennung. Falls die Zugriffsrechte der virtuellen Gerätedateien
-es erfordern, setze zusätzlich `--sudo` vor den Befehl.
+Use the installed menu's **Rebuild on replacement SSD** action or the
+installed `zfs-fskit` command for a registered, exported disk pool. The
+workflow requires one missing member, three healthy survivors and a new
+dedicated GPT partition. The original GPT partition UUID must be absent
+from the live IORegistry. The replacement needs its own unused GPT UUID
+and at least the registered size of the failed partition. Its ZFS label and
+filesystem header areas must be zeroed.
+
+Use the original and new GPT partition UUIDs in that order. The first
+command performs a read-only preflight. The second explicitly authorizes
+writes for the verified replacement.
+
+```sh
+zfs-fskit zpool replace POOL OLD_UUID NEW_UUID
+zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --confirm-replace
+```
+
+The menu offers **Check only** and requires typing the pool name to confirm
+a rebuild. The write operation repeats preflight on its own exclusively
+opened descriptors. The service checks their identities and geometry and
+verifies the pool GUID, RAIDZ1 topology, ZFS labels and the independent
+marker in the metadata object set during a read-only import. ZFS finds the
+missing leaf by its ZFS vdev GUID. The replacement partition stays outside
+the active vdev registry until attach.
+
+Native ZFS resilvering reconstructs the missing member from the three
+survivors. The service reports phases and scan byte counts in Terminal.
+It waits for resilvering and detachment of the old leaf, completes a
+verification scrub, exports, and verifies a healthy read-only reimport of
+all four members. The installed command updates the registered UUID and
+partition size only after it verifies all four members online with zero
+reported errors and a completed error-free scrub.
+
+Keep the enclosure connected and Terminal open until export finishes. The
+broker and pool service ignore normal interrupt, termination and hangup
+signals during the confirmed disk operation. A hard process kill, power
+failure or media disconnect can still interrupt it. If the pool completed
+the rebuild and scrub before registration was updated, the menu's
+**Finalize replacement** action or the following command verifies the result
+and completes the saved registration change.
+
+```sh
+zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --finalize
+```
+
+Finalization requires a healthy four-member reimport and a completed,
+error-free scrub. An interruption that leaves an in-progress replacement
+on disk falls outside this workflow. The blank-target checks reject a
+partly written replacement, and an in-progress ZFS replacement topology
+can prevent ordinary imports.
+
+## Destroy a pool
+
+The installed menu's **Destroy pool** action shows the pool name, GUID and
+four GPT partition UUIDs, then requires typing the pool name. The installed
+CLI requires the registered pool GUID and `--confirm-destroy-pool`.
+
+```sh
+zfs-fskit zpool destroy POOL --confirm-destroy-pool EXPECTED_GUID
+```
+
+Destruction requires an exported pool with four healthy registered
+partitions, their expected sizes, and no pending replacement. The broker
+claims the four devices exclusively. Before enabling writes, the service
+verifies identity, topology, the requested GUID and the on-disk marker in
+a read-only import. The operation destroys the ZFS pool and its datasets
+and snapshots within the existing GPT partitions. Disk sanitization and
+repartitioning are separate operations. The installed CLI archives the
+local registration after native destruction succeeds.
+
+## Virtual devices and test coverage
+
+For standalone HDI fixtures, pass `--virtual` before the script's command.
+Use separate local regular image files with suitable GPT partitions and
+attach them with `hdiutil attach -nomount`. Three images suffice for
+read-only access with one explicitly missing member. The selector checks
+the GPT and device information from `diskutil` against the `hdiutil`
+attachment mapping. The broker normally runs as the current user. If the
+virtual device permissions require elevation, pass `--sudo` before the
+script's command as well.
 
 ```sh
 ./scripts/fskit-disks.py --virtual plan tdas_lab "$@"
 ./scripts/fskit-disks.py --virtual status tdas_lab "$@"
 ```
 
-## Selektortests
+The Python wrapper is the development operator for selection, creation,
+status, service, snapshot and scrub. The installed menu and CLI coordinate
+registered replacement and destruction. The HDI lifecycle test exercises
+those native operations directly through the in-tree broker and service.
 
 ```sh
 python3 -B tests/fskit/test_disks.py -v
+make check-fskit-disks
 ```
 
-Die Selektortests simulieren die Inventarabfragen und den Gerätebroker.
-Die temporären Image-Dateien entstehen unter `.local-build/`. Die
-Hardware- und FSKit-Integration erfordern separate Tests.
+The selector tests use simulated inventory and broker responses. The latest
+[HDI lifecycle test](test_virtual_disks.py) passed using disposable GPT
+images and macOS raw character devices under an ordinary account. It
+verified read-only access with a missing member, a read-only replacement
+plan, native resilver onto a fifth image, a clean scrub and payload readback
+after full reimport. It also checked that rejected operations left image
+digests intact and that normal import refused the destroyed test pool.
+Physical SSD swaps and destruction were outside these tests. The
+[verification summary](README.md) lists the separate physical checks and
+coverage limits.

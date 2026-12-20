@@ -18,6 +18,7 @@ export TERRACLI_TEST_LOG="$fixture/calls"
 export TERRACLI_TEST_INVENTORY="$fixture/devices.plist"
 export TERRACLI_TEST_GUID=18446744073709551614
 export TERRACLI_TEST_HEALTH=ONLINE
+export TERRACLI_TEST_REBUILD_STATE="$fixture/rebuild-state"
 
 app="$fixture/Relocated ZFSFSKit.app"
 helpers="$app/Contents/Helpers"
@@ -57,6 +58,42 @@ case "${1:-}" in
   status|snapshot|scrub)
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "${7:-}" >> "$TERRACLI_TEST_LOG"
     ;;
+  plan-rebuild|--confirm-replace|--confirm-destroy|--confirm-destroy-pool)
+    (IFS=$'\t'; printf '%s\n' "$*") >> "$TERRACLI_TEST_LOG"
+    case "$1" in
+      plan-rebuild)
+        [[ "$#" == 10 && ! -e "$TERRACLI_TEST_REBUILD_STATE" ]] || exit 9
+        ;;
+      --confirm-replace)
+        [[ "$#" == 11 && "$2" == rebuild ]]
+        pending="$TERRACLI_TEST_HOME/Library/Application Support/OpenZFS-FSKit/$3/replace-pending.json"
+        [[ "$(/usr/bin/stat -f '%Lp' "$pending")" == 600 ]]
+        if [[ "${TERRACLI_TEST_CHECK_LOCK:-}" == yes ]]; then
+          status=0
+          zfs-fskit zpool replace "$3" "$9" "$5" --finalize > "$TERRACLI_TEST_REBUILD_STATE.lock" 2>&1 || status=$?
+          [[ "$status" == 1 ]]
+          /usr/bin/grep -Fq 'läuft bereits eine Pool-Operation' "$TERRACLI_TEST_REBUILD_STATE.lock"
+        fi
+        printf 'rebuilt\n' > "$TERRACLI_TEST_REBUILD_STATE"
+        if [[ "${TERRACLI_TEST_EDIT_CONFIG:-}" == yes ]]; then
+          config="$TERRACLI_TEST_HOME/Library/Application Support/OpenZFS-FSKit/$3/pool.json"
+          /usr/bin/sed 's/67108864/67112960/' "$config" > "$config.changed"
+          /bin/cat "$config.changed" > "$config"
+          /bin/rm "$config.changed"
+        fi
+        [[ "$TERRACLI_TEST_MODE" != interrupted ]] || exit 7
+        ;;
+      --confirm-destroy)
+        [[ "$#" == 7 && "$2" == create ]]
+        [[ "$TERRACLI_TEST_MODE" != failed-create ]] || exit 8
+        ;;
+      --confirm-destroy-pool)
+        [[ "$#" == 8 && "$2" == destroy ]]
+        [[ "$TERRACLI_TEST_MODE" != failed-destroy ]] || exit 8
+        ;;
+    esac
+    exit 0
+    ;;
   *) printf '<%s>\n' "$@"; exit 0 ;;
 esac
 if [[ "$1" == status ]]; then
@@ -65,8 +102,28 @@ if [[ "$1" == status ]]; then
       failed) exit 7 ;;
     esac
     printf '%s guid=%s RAIDZ1\n' "$2" "$TERRACLI_TEST_GUID"
-    printf 'root  %s read=0 write=0 checksum=0\n' "$TERRACLI_TEST_HEALTH"
-    printf '  raidz  ONLINE read=0 write=0 checksum=0\n'
+    health=$TERRACLI_TEST_HEALTH
+    if [[ "$3" == - || "$4" == - || "$5" == - || "$6" == - ]]; then health=DEGRADED; fi
+    printf 'root  %s read=0 write=0 checksum=0\n' "$health"
+    if [[ -f "$TERRACLI_TEST_REBUILD_STATE" ]]; then
+        case "$(/bin/cat "$TERRACLI_TEST_REBUILD_STATE")" in
+          rebuilt) printf 'scan scrub finished errors=0 processed=8192\n' ;;
+          pending) printf 'scan resilver in progress errors=0 processed=4096\n' ;;
+        esac
+    fi
+    printf '  raidz  %s read=0 write=0 checksum=0\n' "$health"
+    printf '    ashift=12\n'
+    slot=10
+    for member in "$3" "$4" "$5" "$6"; do
+        if [[ "$member" == - ]]; then
+            printf '    disk - UNAVAIL read=0 write=0 checksum=0\n'
+        else
+            errors=0
+            if [[ "$TERRACLI_TEST_MODE" == damaged-leaf && "$slot" == 12 ]]; then errors=1; fi
+            printf '    disk /dev/rdisk%ds2 ONLINE read=%d write=0 checksum=0\n' "$slot" "$errors"
+        fi
+        slot=$((slot + 1))
+    done
     printf 'dataset available_bytes=1024 used_bytes=513\n'
 fi
 STUB
@@ -345,5 +402,147 @@ printf '{"pool":"inert","members":["%s","%s","%s","%s"],"sizes":[67108864,134217
 zfs-fskit register-config "$fixture/extra-fields.json" > "$out"
 if /usr/bin/grep -Eq 'command|socket|untrusted' "$base/inert/pool.json"; then fail 'Foreign fields must not be stored'; fi
 [[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nstatus' ]] || fail 'Foreign fields must not be used by broker'
+
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_MODE=failed zfs-fskit inspect testpool > "$out"
+match '"pool":"testpool"' "$out"
+match '"guid":"'"$TERRACLI_TEST_GUID"'"' "$out"
+match '"sizes":[67108864,134217728,134217728,134217728]' "$out"
+match '"members":["'"$uuid1"'","'"$uuid2"'","'"$uuid3"'","'"$uuid4"'"]' "$out"
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'inspect must use local registration only'
+
+new=AAAAAAAA-0000-0000-0000-000000000005
+newer=AAAAAAAA-0000-0000-0000-000000000006
+pending="$base/testpool/replace-pending.json"
+cp "$config" "$fixture/original-registration.json"
+replace=(zfs-fskit zpool replace testpool "$uuid2" "$new")
+rejected 2 zpool replace testpool "$uuid2" "$uuid2"
+rejected 2 "${replace[@]}" --unrecognized
+rejected 1 "${replace[@]}" --finalize
+match 'keine passende Wiederanlaufdatei' "$err"
+rejected 1 "${replace[@]}"
+match 'ist noch verbunden' "$err"
+missing "$pending"
+members=("$new" "$uuid1" "$uuid3" "$uuid4")
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+rejected 1 "${replace[@]}"
+match 'Ersatzpartition ist zu klein' "$err"
+members=("$uuid1" "$new" "$uuid3" "$uuid4")
+inventory 67112960 > "$TERRACLI_TEST_INVENTORY"
+rejected 1 "${replace[@]}"
+match 'Partitionsgrößen der drei verbliebenen Mitglieder' "$err"
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+TERRACLI_TEST_MOUNTS='[{"source":"zfs://localhost/testpool","type":"zfs","path":"/Volumes/FSKit test","flags":0,"extendedFlags":2}]' rejected 1 "${replace[@]}"
+match 'ist über FSKit eingehängt' "$err"
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Unsafe replace must not call broker'
+
+TERRACLI_TEST_GUID=3 rejected 1 "${replace[@]}"
+match 'GUID stimmt nicht' "$err"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Wrong GUID must prevent rebuild plan'
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_MODE=damaged-leaf rejected 1 "${replace[@]}" --confirm-replace
+match 'drei fehlerfreie ONLINE-Mitglieder' "$err"
+missing "$pending"
+: > "$TERRACLI_TEST_LOG"
+
+"${replace[@]}" > "$out"
+match 'Austauschplan für testpool geprüft (Slot 2, mindestens 134217728 Byte)' "$out"
+cmp "$fixture/original-registration.json" "$config"
+missing "$pending"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild' ]] || fail 'Plan must only read and never create a journal'
+match "$(printf 'status\ttestpool\t%s\t-\t%s\t%s\t' "$uuid1" "$uuid3" "$uuid4")" "$TERRACLI_TEST_LOG"
+match "$(printf 'plan-rebuild\ttestpool\t%s\t%s\t%s\t%s\t2\t%s\t%s\t134217728' "$uuid1" "$new" "$uuid3" "$uuid4" "$uuid2" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+
+printf 'nonblank\n' > "$TERRACLI_TEST_REBUILD_STATE"
+rejected 9 "${replace[@]}" --confirm-replace
+missing "$pending"
+rm "$TERRACLI_TEST_REBUILD_STATE"
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_MODE=interrupted TERRACLI_TEST_CHECK_LOCK=yes rejected 7 "${replace[@]}" --confirm-replace
+match 'Wiederanlaufdatei bleibt erhalten' "$err"
+match "$new" "$pending"
+cmp "$fixture/original-registration.json" "$config"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild\n--confirm-replace' ]] || fail 'Interrupted rebuild must keep old registration'
+match "$(printf '%s\trebuild\ttestpool\t%s\t%s\t%s\t%s\t2\t%s\t%s\t134217728' --confirm-replace "$uuid1" "$new" "$uuid3" "$uuid4" "$uuid2" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+
+: > "$TERRACLI_TEST_LOG"
+rejected 9 "${replace[@]}" --confirm-replace
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild' ]] || fail 'Nonblank replacement must never be written again'
+printf 'pending\n' > "$TERRACLI_TEST_REBUILD_STATE"
+rejected 1 "${replace[@]}" --finalize
+match 'fehlerfreier Scrub' "$err"
+cmp "$fixture/original-registration.json" "$config"
+printf 'rebuilt\n' > "$TERRACLI_TEST_REBUILD_STATE"
+: > "$TERRACLI_TEST_LOG"
+"${replace[@]}" --finalize > "$out"
+match 'lokale Registrierung aktualisiert' "$out"
+match "$new" "$config"
+missing "$pending"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Finalization must not write to disks'
+cp "$config" "$fixture/first-replacement.json"
+
+rm "$TERRACLI_TEST_REBUILD_STATE"
+members=("$uuid1" "$newer" "$uuid3" "$uuid4")
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+replace=(zfs-fskit zpool replace testpool "$new" "$newer")
+TERRACLI_TEST_EDIT_CONFIG=yes rejected 1 "${replace[@]}" --confirm-replace
+match 'Registrierung von testpool wurde während' "$err"
+match '67112960' "$config"
+match "$newer" "$pending"
+rejected 1 "${replace[@]}" --finalize
+match 'keine passende Wiederanlaufdatei' "$err"
+cat "$fixture/first-replacement.json" > "$config"
+rm "$TERRACLI_TEST_REBUILD_STATE"
+: > "$TERRACLI_TEST_LOG"
+"${replace[@]}" --confirm-replace > "$out"
+match 'lokale Registrierung aktualisiert' "$out"
+match "$newer" "$config"
+missing "$pending"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild\n--confirm-replace\nstatus' ]] || fail 'Confirmed rebuild must end with read-only verification'
+
+: > "$TERRACLI_TEST_LOG"
+rejected 2 zpool create createpool "${members[@]}"
+rejected 1 zpool create createpool "${members[@]}" --confirm-create
+match 'gehört bereits zu' "$err"
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Unconfirmed create and claimed members must not reach broker'
+
+members=(BBBBBBBB-0000-0000-0000-000000000001 BBBBBBBB-0000-0000-0000-000000000002
+         BBBBBBBB-0000-0000-0000-000000000003 BBBBBBBB-0000-0000-0000-000000000004)
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+TERRACLI_TEST_MODE=failed-create rejected 8 zpool create createpool "${members[@]}" --confirm-create
+created_config="$base/createpool/pool.json"
+missing "$created_config"
+: > "$TERRACLI_TEST_LOG"
+zpool create createpool "${members[@]}" --confirm-create > "$out"
+match 'wurde angelegt und lokal registriert' "$out"
+match '"pool" : "createpool"' "$created_config"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'--confirm-destroy\nstatus' ]] || fail 'Create must verify status before registration'
+match "$(printf '%s\tcreate\tcreatepool\t%s\t%s\t%s\t%s' --confirm-destroy "${members[@]}")" "$TERRACLI_TEST_LOG"
+
+printf 'starter\n' > "$base/createpool/start.command"
+: > "$TERRACLI_TEST_LOG"
+rejected 2 zpool destroy createpool
+rejected 1 zpool destroy createpool --confirm-destroy-pool 891
+match 'bestätigte Pool-GUID stimmt nicht' "$err"
+TERRACLI_TEST_MOUNTS='[{"source":"zfs://localhost/createpool","type":"zfs","path":"/Volumes/FSKit test","flags":0,"extendedFlags":2}]' \
+    rejected 1 zpool destroy createpool --confirm-destroy-pool "$TERRACLI_TEST_GUID"
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Unsafe destroy must not reach broker'
+TERRACLI_TEST_MODE=damaged-leaf rejected 1 zpool destroy createpool --confirm-destroy-pool "$TERRACLI_TEST_GUID"
+match 'ONLINE ohne Gerätefehler' "$err"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Destroy must reject one unhealthy leaf'
+TERRACLI_TEST_MODE=failed-destroy rejected 8 zpool destroy createpool --confirm-destroy-pool "$TERRACLI_TEST_GUID"
+cp "$created_config" "$fixture/before-destroy.json"
+: > "$TERRACLI_TEST_LOG"
+zpool destroy createpool --confirm-destroy-pool "$TERRACLI_TEST_GUID" > "$out"
+match 'wurde gelöscht und die lokale Registrierung archiviert' "$out"
+match "$(printf '%s\tdestroy\tcreatepool\t%s\t%s\t%s\t%s\t%s' --confirm-destroy-pool "${members[@]}" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+missing "$created_config"
+cmp "$fixture/before-destroy.json" "$base/createpool"/pool.destroyed-*.json
+match 'starter' "$base/createpool/start.command"
+rejected 1 zfs-fskit inspect createpool
+touch "$base/ordinary.txt"
+mkdir "$base/unregistered"
+zpool list > "$out"
+if /usr/bin/grep -Eq 'createpool|ordinary.txt|unregistered' "$out"; then fail 'Only active registrations must be listed'; fi
 
 printf 'FSKit installer CLI synthetic tests passed.\n'

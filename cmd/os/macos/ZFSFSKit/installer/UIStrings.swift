@@ -50,6 +50,11 @@ enum UIString {
     case installedDetail
     case enableExtension
     case enableExtensionDetail
+    case menuStarting
+    case menuLaunched
+    case menuLaunchFailed
+    case menuUsage
+    case menuRestart
     case showApp
     case showTools
     case goBack
@@ -287,10 +292,10 @@ enum UIString {
             )
         case .appDetail:
             (
-                "App with a file system extension for macOS.",
-                "App mit Dateisystemerweiterung für macOS.",
-                "App avec extension de système de fichiers pour macOS.",
-                "App con extensión del sistema de archivos para macOS."
+                "Includes the file system extension and the menu bar icon. The icon works without updating PATH.",
+                "Enthält die Dateisystemerweiterung und das Menüleistensymbol. Das Symbol funktioniert ohne PATH-Anpassung.",
+                "Inclut l’extension de système de fichiers et l’icône dans la barre des menus. L’icône fonctionne sans modifier le PATH.",
+                "Incluye la extensión del sistema de archivos y el icono de la barra de menús. El icono funciona sin modificar el PATH."
             )
         case .required:
             (
@@ -424,6 +429,41 @@ enum UIString {
                 "Wähle in OpenZFS FSKit „File System Extension Settings…“. Aktiviere anschließend „OpenZFS Filesystem Extension“ in den Systemeinstellungen.",
                 "Dans OpenZFS FSKit, choisissez « File System Extension Settings… ». Activez ensuite « OpenZFS Filesystem Extension » dans Réglages Système.",
                 "En OpenZFS FSKit, elige «File System Extension Settings…». Después activa «OpenZFS Filesystem Extension» en Ajustes del Sistema."
+            )
+        case .menuStarting:
+            (
+                "Starting the menu bar app…",
+                "Menüleisten-App wird gestartet …",
+                "Démarrage de l’app de la barre des menus…",
+                "Iniciando la app de la barra de menús…"
+            )
+        case .menuLaunched:
+            (
+                "Menu bar app started",
+                "Menüleisten-App gestartet",
+                "App de la barre des menus démarrée",
+                "App de la barra de menús iniciada"
+            )
+        case .menuLaunchFailed:
+            (
+                "Could not start the menu bar app",
+                "Menüleisten-App konnte nicht gestartet werden",
+                "Impossible de démarrer l’app de la barre des menus",
+                "No se pudo iniciar la app de la barra de menús"
+            )
+        case .menuUsage:
+            (
+                "Use the OpenZFS icon in the menu bar to manage pools and open the app.",
+                "Über das OpenZFS-Symbol in der Menüleiste kannst du Pools verwalten und die App öffnen.",
+                "Utilisez l’icône OpenZFS dans la barre des menus pour gérer les pools et ouvrir l’app.",
+                "Usa el icono de OpenZFS en la barra de menús para gestionar pools y abrir la app."
+            )
+        case .menuRestart:
+            (
+                "Open OpenZFS FSKit to try starting the menu bar app again.",
+                "Öffne OpenZFS FSKit, um die Menüleisten-App erneut zu starten.",
+                "Ouvrez OpenZFS FSKit pour relancer l’app de la barre des menus.",
+                "Abre OpenZFS FSKit para volver a iniciar la app de la barra de menús."
             )
         case .showApp:
             (

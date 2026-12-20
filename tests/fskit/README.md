@@ -1,8 +1,9 @@
 # FSKit verification on Apple Silicon
 
 The development build ran on arm64 macOS 27.2.1 using the macOS 27.3 SDK.
-The suite uses disposable 96 MiB and 128 MiB regular files on APFS. It needs no system
-mount, raw device access, kext, root privileges or signing identity.
+The standard `check-fskit` suite uses disposable regular files on APFS and
+runs without a system mount, raw device access, kext, root privileges or
+signing identity.
 
 Run `./scripts/fskit-build.sh` and `make check-fskit` at the repository root.
 The second command creates fresh data under `.local-build/` on each run.
@@ -22,6 +23,8 @@ The second command creates fresh data under `.local-build/` on each run.
 | [SSD selection](test_ssds.py) | Passed | Synthetic APFS inventory, volume identity, physical separation, file permissions and explicit private socket |
 | [Local wrapper](test_local.py) | Passed | Private configuration, client and service arguments, directory permissions and simulated socket handling |
 | [Packaging](test_package.sh) | Passed | Simulated profiles, ad-hoc code signatures, detection of a changed device opener, relocated application and helper I/O |
+| [Native disk broker and service](test_virtual_disks.py) | Passed on HDI | Read-only degraded import, replacement resilver, verification scrub, four-member reimport and explicit pool destruction |
+| [Menu units](test_menu.sh) | Passed | Synthetic inventory and health attribution, pool status, command arguments, confirmation flags and shell quoting |
 
 A separate restart check ended the foreground service abruptly after the
 client had synchronized and exited. A new process on a fresh socket imported
@@ -33,17 +36,22 @@ during a resilver or durability of unsynchronized writes.
 
 The [disk selector](test_disks.py) uses simulated inventories in the
 standard suite. The [disk pool test](test_disk_pool.c) links a test-only
-macOS library to simulate four 4 KiB devices backed by new private files.
+macOS library to simulate four 4 KiB members and a replacement backed by new
+private files.
 It checks descriptor identity, alignment, refusal to overwrite existing
 data, and reimport after the simulated devices are reordered and renumbered.
 It omits each of the four members in turn, reads back 131,083 bytes,
 and counts writes and requests to the missing device during each
-read-only session. The app, service and device opener have no dependency
-on that test library.
+read-only session. It also checks the read-only rebuild plan, refusal of
+invalid GUIDs and devices, and export when a candidate becomes nonempty
+before attach. It then resilvers a larger replacement, verifies the saved
+payload on a healthy four-member pool, destroys that pool and checks that
+normal import refuses it. The app, service and device opener have no
+dependency on that test library.
 
-The optional target below attaches four temporary GPT disk
-images, uses the macOS raw character devices and requires no administrator
-privileges. Run it from an in-tree build. Its images are disposable.
+The optional target below attaches four temporary GPT disk images and a
+fifth image for the replacement. It uses macOS raw character devices
+under an ordinary user account. Run it from an in-tree build.
 
 ```sh
 make check-fskit-disks
@@ -57,11 +65,24 @@ active session, and an attempt to overwrite the pool. Reversing UUID order
 preserved the correct topology. SHA-256 digests of all four images were
 unchanged across read-only operations and rejected writes.
 
-The automated virtual disk lifecycle test also passed after disconnecting
-and reattaching the images in reverse order. With one image detached, it
-read the same payload from the three survivors. The service refused writes
-and the image digests stayed unchanged. The test reattached all four,
-removed its test payload and detached all image devices.
+The latest [automated HDI lifecycle test](test_virtual_disks.py) passed.
+The test reattached the images in reverse order, detached one member and
+verified the original payload through the three survivors. It verified
+read-only enforcement and compared image digests before and after the
+rebuild plan and rejected requests. The broker refused a still-present old
+GPT UUID, a nonempty target, a target below the recorded minimum size,
+an incorrect pool GUID and missing or incorrect confirmation flags.
+
+The test then rebuilt onto the separate blank image. It verified the
+same pool GUID, an error-free scrub, four online members and the original
+payload after export and reattach. It confirmed that the detached old
+image's digest stayed unchanged. Finally, it checked that refused destroy
+requests left all image digests intact, then destroyed the test pool with
+the correct GUID and confirmation. After another detach and reattach,
+`status` and `serve-ro` refused the destroyed pool.
+
+The [direct-device guide](DISKS.md) describes the rebuild and destroy
+requirements and the interruption limits.
 
 ## Signed development build
 
@@ -103,6 +124,9 @@ Run `make check-fskit-installer` for the separate Swift and packaging
 checks. They use mock inventories and a disposable home directory.
 The activator tests mock Finder's volume list, including duplicate entries,
 conflicts, failed lookups, and a mount change during registration.
+Run `tests/fskit/test_menu.sh` for the menu's inventory, status and request
+logic using synthetic inputs. These tests run without launching the menu,
+executing its pool commands or accessing real devices or status files.
 
 The arm64 installer was also signed with Developer ID through Xcode.
 The host, extension and service profiles authorized all devices. The
@@ -110,6 +134,9 @@ installer and nested host both passed ticket validation and Gatekeeper
 after a ZIP round trip. A separate local harness ran the installation
 transaction twice with the signed payload in a temporary home. It verified
 all seven command links, a single PATH entry and the installed signatures.
+It also upgraded a copy of the build 2412 Development app to the build 2415
+Developer ID app in an isolated home and verified all seven command links
+after the upgrade.
 The harness simulated an idle system. The actual installer preflight on
 the active system correctly blocked replacement in all four languages.
 These checks do not cover installation and activation on a second Mac.
@@ -117,7 +144,7 @@ These checks do not cover installation and activation on a second Mac.
 ## Optional signed mount test
 
 Launch only the installed signed app and enable its extension using the
-[packaging guide](../../cmd/os/macos/ZFSFSKit/packaging/README.md#apple-development-or-developer-id-signing).
+[packaging guide](../../cmd/os/macos/ZFSFSKit/packaging/README.md#signing-and-verification).
 Stop any existing service using the same App Group. Run the test as your
 normal user and pass the installed app path. The test verifies the Apple
 signature and the exact enabled extension path reported by FSClient.
@@ -146,8 +173,11 @@ The callback tests invoke FSKit directly. The in-process volume test
 supplies the task options and mutable buffer. The signed mount checks
 cover macOS mount and file APIs with disposable files. Independent
 OpenZFS compatibility and production safety remain unverified.
-Direct writes require all four members. Three-member imports allow
-read-only access. The destructive failure and replacement tests cover
-file vdevs only.
+Ordinary three-member imports provide read-only access. The explicitly
+confirmed rebuild is the dedicated write path for three healthy members
+and a blank replacement. Disk replacement and destruction have been
+verified on simulated devices and HDI partitions. Physical SSD swaps,
+physical pool destruction and sudden interruption during resilver remain
+untested.
 The SDK reports deprecated FSKit Operations protocols. The build retains
 them for the existing block-resource client. This is a development result.

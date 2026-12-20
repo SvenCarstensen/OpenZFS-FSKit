@@ -5,6 +5,8 @@
 #include <sys/dmu_objset.h>
 #include <sys/dmu_tx.h>
 #include <sys/dsl_dataset.h>
+#include <sys/dsl_pool.h>
+#include <sys/dsl_scan.h>
 #include <sys/sa.h>
 #include <sys/spa.h>
 #include <sys/vdev.h>
@@ -38,6 +40,8 @@ typedef struct fskit_pool_file {
 
 /* A directory can never be admitted to the file descriptor registry. */
 static const char missing_path[] = ZFS_FSKIT_DISK_MISSING_PATH;
+/* A valid label path which is deliberately never admitted to the registry. */
+static const char rebuild_missing_path[] = ZFS_FSKIT_DISK_REBUILD_MISSING_PATH;
 static const char lab_pool_comment[] = "openzfs-fskit-lab-v1";
 
 /* Control calls serialize separately from the I/O workers opening vdevs. */
@@ -64,7 +68,7 @@ open_pinned_vdev(const char *path, int flags, int *fd)
 
 	if (flags & (O_CREAT | O_TRUNC | O_APPEND))
 		return (EACCES);
-	if (strcmp(path, missing_path) == 0)
+	if (strcmp(path, missing_path) == 0 || strcmp(path, rebuild_missing_path) == 0)
 		return (ENOENT);
 
 	pthread_mutex_lock(&files_lock);
@@ -219,8 +223,11 @@ fail:
 }
 
 static int
-remember_disk(const char *path, int source_fd, boolean_t read_only)
+remember_disk(const char *path, int source_fd, boolean_t read_only,
+    boolean_t vdev_open)
 {
+	if (strcmp(path, rebuild_missing_path) == 0)
+		return (EINVAL);
 	int fd = fcntl(source_fd, F_DUPFD_CLOEXEC, 0);
 	if (fd < 0)
 		return (errno);
@@ -261,7 +268,7 @@ remember_disk(const char *path, int source_fd, boolean_t read_only)
 	pthread_mutex_lock(&files_lock);
 	fskit_pool_file_t *file = &files[file_count++];
 	*file = (fskit_pool_file_t){
-		.fd = fd, .vdev_open = B_TRUE, .read_only = read_only,
+		.fd = fd, .vdev_open = vdev_open, .read_only = read_only,
 		.disk = B_TRUE, .raw_device = device, .bytes = bytes,
 		.block_size = block_size
 	};
@@ -822,13 +829,13 @@ decode_disk_label(const char *pool, nvlist_t *config, disk_label_t *label)
  * The SPA verifies label checksums and loads the MOS during read-only import.
  */
 static int
-read_disk_config(const char *pool, boolean_t degraded, nvlist_t **config)
+read_disk_config(const char *pool, const char *absent, nvlist_t **config)
 {
 	vdev_phys_t *phys;
 	nvlist_t *best = NULL;
 	disk_label_t newest = { 0 };
 	uint64_t leaf_guids[FSKIT_POOL_VDEVS] = { 0 };
-	size_t expected = degraded ? FSKIT_POOL_VDEVS - 1 : FSKIT_POOL_VDEVS;
+	size_t expected = absent != NULL ? FSKIT_POOL_VDEVS - 1 : FSKIT_POOL_VDEVS;
 	if (file_count != expected)
 		return (EINVAL);
 	int error = posix_memalign((void **)&phys, PAGESIZE, sizeof (*phys));
@@ -908,13 +915,13 @@ read_disk_config(const char *pool, boolean_t degraded, nvlist_t **config)
 				break;
 		}
 		if (i == file_count) {
-			if (!degraded || missing_guid != 0) {
+			if (absent == NULL || missing_guid != 0) {
 				nvlist_free(best);
 				return (EINVAL);
 			}
 			missing_guid = newest.members[j];
 			disk_manifest[j] = (zfs_fskit_disk_t){
-				.path = missing_path, .fd = -1, .guid = missing_guid
+				.path = absent, .fd = -1, .guid = missing_guid
 			};
 		} else {
 			disk_manifest[j] = (zfs_fskit_disk_t){
@@ -940,9 +947,9 @@ read_disk_config(const char *pool, boolean_t degraded, nvlist_t **config)
 }
 
 static int
-permit_disk_writes(void)
+check_disk_descriptors(boolean_t flush)
 {
-	if (file_count != FSKIT_POOL_VDEVS || disk_missing_guid != 0)
+	if (file_count != FSKIT_POOL_VDEVS)
 		return (EPERM);
 	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++) {
 		dev_t device;
@@ -956,14 +963,30 @@ permit_disk_writes(void)
 		if (device != files[i].raw_device || bytes != files[i].bytes ||
 		    block_size != files[i].block_size)
 			return (ENXIO);
-		error = libzpool_disk_flush(files[i].fd);
+		error = flush ? libzpool_disk_flush(files[i].fd) : 0;
 		if (error != 0)
 			return (error);
 	}
-	pthread_mutex_lock(&files_lock);
-	disk_writes_allowed = B_TRUE;
-	pthread_mutex_unlock(&files_lock);
 	return (0);
+}
+
+static void
+set_disk_writes(boolean_t enabled)
+{
+	pthread_mutex_lock(&files_lock);
+	disk_writes_allowed = enabled;
+	pthread_mutex_unlock(&files_lock);
+}
+
+static int
+permit_disk_writes(void)
+{
+	if (disk_missing_guid != 0)
+		return (EPERM);
+	int error = check_disk_descriptors(B_TRUE);
+	if (error == 0)
+		set_disk_writes(B_TRUE);
+	return (error);
 }
 
 static int
@@ -1000,7 +1023,7 @@ open_disk_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++) {
 		if (paths[i] == NULL)
 			continue;
-		error = remember_disk(paths[i], fds[i], read_only);
+		error = remember_disk(paths[i], fds[i], read_only, B_TRUE);
 		if (error == 0 && create)
 			error = check_disk_blank(&files[i]);
 		if (error != 0)
@@ -1009,7 +1032,7 @@ open_disk_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 
 	props = pool_props();
 	if (!create) {
-		error = read_disk_config(pool, gaps != 0, &config);
+		error = read_disk_config(pool, gaps != 0 ? missing_path : NULL, &config);
 		if (error != 0)
 			goto out;
 
@@ -1050,7 +1073,7 @@ open_disk_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 
 	(void) strlcpy(pool_name, pool, sizeof (pool_name));
 	if (create)
-		error = read_disk_config(pool, B_FALSE, &config);
+		error = read_disk_config(pool, NULL, &config);
 	if (error == 0)
 		error = enable_writes(pool);
 	if (error == 0 && !create)
@@ -1347,7 +1370,15 @@ attach_replacement(const char *pool, uint64_t guid, size_t replacement)
 
 	if (error == 0) {
 		nvlist_t *root = new_vdev(VDEV_TYPE_ROOT);
-		nvlist_t *leaf = file_vdev(files[replacement].path);
+		fskit_pool_file_t *file = &files[replacement];
+		nvlist_t *leaf;
+		if (file->disk) {
+			leaf = new_vdev(VDEV_TYPE_DISK);
+			fnvlist_add_string(leaf, ZPOOL_CONFIG_PATH, file->path);
+			fnvlist_add_uint64(leaf, ZPOOL_CONFIG_WHOLE_DISK, 0);
+		} else {
+			leaf = file_vdev(file->path);
+		}
 		fnvlist_add_nvlist_array(root, ZPOOL_CONFIG_CHILDREN,
 		    (const nvlist_t *const *)&leaf, 1);
 		error = spa_vdev_attach(spa, guid, root, B_TRUE, B_FALSE);
@@ -1687,6 +1718,410 @@ wait_for_replacement(const char *pool, const char *old_path,
 		error = spa_wait(pool, ZPOOL_WAIT_REPLACE, &waited);
 	if (error == 0)
 		error = verify_replacement(pool, old_path, new_path);
+	return (error);
+}
+
+static int
+disk_maintenance_args(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid)
+{
+	if (!initialized || pool == NULL || pool_namecheck(pool, NULL, NULL) ||
+	    paths == NULL || fds == NULL || expected_guid == 0)
+		return (EINVAL);
+	if (pool_name[0] != '\0')
+		return (EBUSY);
+	for (size_t i = 0; i < FSKIT_POOL_VDEVS; i++) {
+		if (paths[i] == NULL || fds[i] < 0)
+			return (EINVAL);
+	}
+	return (0);
+}
+
+static int
+disk_maintenance_import(const char *pool, nvlist_t *config,
+    boolean_t read_only)
+{
+	nvlist_t *props = pool_props();
+	char name[ZFS_MAX_DATASET_NAME_LEN];
+	if (read_only)
+		fnvlist_add_uint64(props, zpool_prop_to_name(ZPOOL_PROP_READONLY),
+		    B_TRUE);
+	(void) nvlist_remove_all(config, ZPOOL_CONFIG_LOAD_INFO);
+	(void) strlcpy(name, pool, sizeof (name));
+	int error = spa_import(name, config, props, 0);
+	nvlist_free(props);
+	if (error == 0) {
+		(void) strlcpy(pool_name, pool, sizeof (pool_name));
+		pool_read_only = read_only;
+		recovery_pending = B_TRUE;
+	}
+	return (error);
+}
+
+/* Preserve the primary error and retain pinned descriptors on export failure. */
+static int
+disk_maintenance_export(const char *pool, int error)
+{
+	if (pool_name[0] == '\0')
+		return (error);
+	if (pool_read_only)
+		dmu_buf_user_evict_wait();
+	int export_error = spa_export(pool, NULL, B_FALSE, B_FALSE);
+	if (export_error == 0) {
+		pool_name[0] = '\0';
+		pool_read_only = B_FALSE;
+		recovery_pending = B_FALSE;
+		set_disk_writes(B_FALSE);
+	} else {
+		fprintf(stderr, "%s: export failed: %s\n", pool,
+		    strerror(export_error));
+	}
+	return (error != 0 ? error : export_error);
+}
+
+static int
+check_disk_rebuild_sources(const char *pool)
+{
+	return (zfs_fskit_check_disk_rebuild(pool, disk_pool_guid, disk_top_guid,
+	    disk_manifest, disk_missing_guid));
+}
+
+/* Report measured scan counts and require a scan started after our request. */
+static int
+wait_disk_rebuild_scan(const char *pool, pool_scan_func_t expected,
+    uint64_t before_txg)
+{
+	spa_t *spa;
+	int error = spa_open(pool, &spa, FTAG);
+	if (error != 0)
+		return (error);
+	dsl_pool_t *dp = spa_get_dsl(spa);
+	const char *name = expected == POOL_SCAN_RESILVER ? "resilver" : "scrub";
+	hrtime_t report_at = 0;
+	for (;;) {
+		pool_scan_stat_t scan;
+		if (spa_suspended(spa)) {
+			error = EIO;
+			break;
+		}
+		error = spa_scan_get_stats(spa, &scan);
+		if (error == 0 && scan.pss_func == expected &&
+		    dp->dp_scan->scn_phys.scn_max_txg > before_txg) {
+			if (scan.pss_errors != 0) {
+				error = EIO;
+				break;
+			}
+			if (scan.pss_state == DSS_CANCELED) {
+				error = ECANCELED;
+				break;
+			}
+			hrtime_t now = gethrtime();
+			if (now >= report_at || scan.pss_state == DSS_FINISHED) {
+				fprintf(stderr, "%s: %s: %llu of %llu bytes examined, "
+				    "%llu bytes %s\n", pool, name,
+				    (u_longlong_t)scan.pss_examined,
+				    (u_longlong_t)scan.pss_to_examine,
+				    (u_longlong_t)scan.pss_processed,
+				    expected == POOL_SCAN_RESILVER ? "resilvered" : "repaired");
+				report_at = now + SEC2NSEC(5);
+			}
+			if (scan.pss_state == DSS_FINISHED)
+				break;
+			if (scan.pss_state != DSS_SCANNING) {
+				error = EIO;
+				break;
+			}
+		} else if (expected != POOL_SCAN_RESILVER ||
+		    !dsl_scan_resilver_scheduled(dp)) {
+			error = ENOENT;
+			break;
+		}
+		(void) usleep(250000);
+	}
+	spa_close(spa, FTAG);
+	return (error);
+}
+
+static int
+verify_disk_rebuild_result(const char *pool, size_t replacement)
+{
+	nvlist_t *config = NULL, **leaves;
+	int error = spa_get_stats(pool, &config, NULL, 0);
+	if (error == 0)
+		error = raidz_leaves(config, &leaves);
+	for (size_t i = 0; error == 0 && i < FSKIT_POOL_VDEVS; i++) {
+		if (disk_manifest[i].guid != disk_missing_guid)
+			continue;
+		fskit_pool_file_t *disk = &files[replacement];
+		uint64_t guid;
+		if (nvlist_lookup_uint64(leaves[i], ZPOOL_CONFIG_GUID, &guid) != 0 ||
+		    guid == 0 || guid == disk_missing_guid) {
+			error = EIO;
+			break;
+		}
+		disk_manifest[i] = (zfs_fskit_disk_t){
+			.path = disk->path, .fd = disk->fd,
+			.device = disk->raw_device, .guid = guid
+		};
+		disk_missing_guid = 0;
+		break;
+	}
+	nvlist_free(config);
+	if (error == 0 && disk_missing_guid != 0)
+		error = EIO;
+	if (error == 0)
+		error = check_disk_pool(pool);
+	return (error);
+}
+
+static int
+check_disk_io_errors(const char *pool)
+{
+	nvlist_t *config = NULL, **leaves;
+	uint64_t count;
+	int error = spa_get_stats(pool, &config, NULL, 0);
+	if (error == 0 && (nvlist_lookup_uint64(config, ZPOOL_CONFIG_ERRCOUNT,
+	    &count) != 0 || count != 0 || nvlist_exists(config, ZPOOL_CONFIG_SUSPENDED)))
+		error = EIO;
+	if (error == 0)
+		error = raidz_leaves(config, &leaves);
+	for (size_t i = 0; error == 0 && i < FSKIT_POOL_VDEVS; i++) {
+		uint64_t *stats;
+		uint_t nstats;
+		if (nvlist_lookup_uint64_array(leaves[i], ZPOOL_CONFIG_VDEV_STATS,
+		    &stats, &nstats) != 0 ||
+		    nstats <= offsetof(vdev_stat_t, vs_checksum_errors) / sizeof (uint64_t)) {
+			error = EIO;
+			break;
+		}
+		const vdev_stat_t *vdev = (const vdev_stat_t *)stats;
+		if (vdev->vs_read_errors != 0 || vdev->vs_write_errors != 0 ||
+		    vdev->vs_checksum_errors != 0)
+			error = EIO;
+	}
+	nvlist_free(config);
+	return (error);
+}
+
+static int
+run_disk_rebuild(const char *pool, nvlist_t *config, size_t replacement)
+{
+	int error = check_disk_descriptors(B_TRUE);
+	if (error != 0)
+		return (error);
+	set_disk_writes(B_TRUE);
+	fprintf(stderr, "%s: importing the three verified sources for rebuild\n", pool);
+	error = disk_maintenance_import(pool, config, B_FALSE);
+	if (error == 0)
+		error = check_disk_rebuild_sources(pool);
+	if (error == 0)
+		error = check_disk_descriptors(B_FALSE);
+	if (error == 0)
+		error = check_disk_blank(&files[replacement]);
+	spa_t *spa;
+	if (error == 0)
+		error = spa_open(pool, &spa, FTAG);
+	if (error != 0)
+		return (error);
+	uint64_t before_txg = spa_last_synced_txg(spa);
+	spa_close(spa, FTAG);
+
+	fprintf(stderr, "%s: attaching the replacement and starting resilver\n", pool);
+	pthread_mutex_lock(&files_lock);
+	files[replacement].vdev_open = B_TRUE;
+	pthread_mutex_unlock(&files_lock);
+	error = attach_replacement(pool, disk_missing_guid, replacement);
+	if (error == 0)
+		error = wait_disk_rebuild_scan(pool, POOL_SCAN_RESILVER, before_txg);
+	boolean_t waited;
+	if (error == 0)
+		error = spa_wait(pool, ZPOOL_WAIT_REPLACE, &waited);
+	if (error == 0)
+		error = verify_disk_rebuild_result(pool, replacement);
+	if (error == 0)
+		error = check_disk_descriptors(B_FALSE);
+	if (error == 0)
+		error = spa_open(pool, &spa, FTAG);
+	if (error != 0)
+		return (error);
+
+	fprintf(stderr, "%s: starting verification scrub\n", pool);
+	before_txg = spa_last_synced_txg(spa);
+	error = spa_scan(spa, POOL_SCAN_SCRUB);
+	spa_close(spa, FTAG);
+	if (error == 0)
+		error = wait_disk_rebuild_scan(pool, POOL_SCAN_SCRUB, before_txg);
+	if (error == 0)
+		error = check_disk_io_errors(pool);
+	return (error);
+}
+
+static int
+verify_disk_rebuild_reimport(const char *pool)
+{
+	zfs_fskit_disk_t expected[FSKIT_POOL_VDEVS];
+	memcpy(expected, disk_manifest, sizeof (expected));
+	uint64_t expected_guid = disk_pool_guid, expected_top = disk_top_guid;
+	nvlist_t *config = NULL;
+	int error = check_disk_descriptors(B_FALSE);
+	if (error == 0)
+		error = read_disk_config(pool, NULL, &config);
+	if (error == 0 && (disk_pool_guid != expected_guid ||
+	    disk_top_guid != expected_top))
+		error = EIO;
+	for (size_t i = 0; error == 0 && i < FSKIT_POOL_VDEVS; i++) {
+		if (disk_manifest[i].guid != expected[i].guid ||
+		    disk_manifest[i].fd != expected[i].fd)
+			error = EIO;
+	}
+	if (error == 0)
+		error = disk_maintenance_import(pool, config, B_TRUE);
+	nvlist_free(config);
+	if (error == 0)
+		error = check_disk_pool(pool);
+	if (error == 0)
+		error = verify_scan(pool, POOL_SCAN_SCRUB);
+	if (error == 0)
+		error = check_disk_io_errors(pool);
+	return (disk_maintenance_export(pool, error));
+}
+
+static int
+rebuild_disks(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], unsigned int target,
+    uint64_t expected_guid, uint64_t minimum_bytes, boolean_t plan)
+{
+	if (target >= FSKIT_POOL_VDEVS || minimum_bytes < SPA_MINDEVSIZE ||
+	    minimum_bytes > INT64_MAX)
+		return (EINVAL);
+	pthread_mutex_lock(&pool_lock);
+	int error = disk_maintenance_args(pool, paths, fds, expected_guid);
+	if (error != 0) {
+		pthread_mutex_unlock(&pool_lock);
+		return (error);
+	}
+
+	nvlist_t *config = NULL;
+	const size_t replacement = FSKIT_POOL_VDEVS - 1;
+	for (size_t i = 0; error == 0 && i < FSKIT_POOL_VDEVS; i++) {
+		if (i != target)
+			error = remember_disk(paths[i], fds[i], plan, B_TRUE);
+	}
+	if (error == 0)
+		error = read_disk_config(pool, rebuild_missing_path, &config);
+	if (error == 0 && (disk_pool_guid != expected_guid || disk_missing_guid == 0))
+		error = EPERM;
+	if (error == 0)
+		error = remember_disk(paths[target], fds[target], plan, B_FALSE);
+	if (error == 0 && files[replacement].bytes < minimum_bytes)
+		error = EOVERFLOW;
+	if (error == 0)
+		error = check_disk_blank(&files[replacement]);
+	if (error == 0)
+		error = check_disk_descriptors(B_FALSE);
+	if (error == 0) {
+		fprintf(stderr, "%s: checking labels and on-disk configuration read-only\n",
+		    pool);
+		error = disk_maintenance_import(pool, config, B_TRUE);
+	}
+	if (error == 0)
+		error = check_disk_rebuild_sources(pool);
+	if (error == 0)
+		error = check_disk_descriptors(B_FALSE);
+	error = disk_maintenance_export(pool, error);
+
+	if (error == 0 && !plan) {
+		error = run_disk_rebuild(pool, config, replacement);
+		if (pool_name[0] != '\0')
+			fprintf(stderr, "%s: %s\n", pool, error == 0 ?
+			    "exporting after rebuild and scrub" : "exporting after rebuild failure");
+		error = disk_maintenance_export(pool, error);
+		if (error == 0) {
+			fprintf(stderr, "%s: verifying four healthy disks by read-only reimport\n",
+			    pool);
+			error = verify_disk_rebuild_reimport(pool);
+		}
+	}
+	nvlist_free(config);
+	if (pool_name[0] == '\0')
+		forget_all_files();
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+int
+fskit_pool_check_rebuild_disks(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], unsigned int target,
+    uint64_t expected_guid, uint64_t minimum_bytes)
+{
+	return (rebuild_disks(pool, paths, fds, target, expected_guid,
+	    minimum_bytes, B_TRUE));
+}
+
+int
+fskit_pool_rebuild_disks(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], unsigned int target,
+    uint64_t expected_guid, uint64_t minimum_bytes)
+{
+	return (rebuild_disks(pool, paths, fds, target, expected_guid,
+	    minimum_bytes, B_FALSE));
+}
+
+int
+fskit_pool_destroy_disks(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid)
+{
+	pthread_mutex_lock(&pool_lock);
+	int error = disk_maintenance_args(pool, paths, fds, expected_guid);
+	if (error != 0) {
+		pthread_mutex_unlock(&pool_lock);
+		return (error);
+	}
+
+	nvlist_t *config = NULL;
+	for (size_t i = 0; error == 0 && i < FSKIT_POOL_VDEVS; i++)
+		error = remember_disk(paths[i], fds[i], B_FALSE, B_TRUE);
+	if (error == 0)
+		error = read_disk_config(pool, NULL, &config);
+	if (error == 0 && disk_pool_guid != expected_guid)
+		error = EPERM;
+	if (error == 0)
+		error = check_disk_descriptors(B_FALSE);
+	if (error == 0)
+		error = disk_maintenance_import(pool, config, B_TRUE);
+	if (error == 0)
+		error = check_disk_pool(pool);
+	if (error == 0)
+		error = check_disk_io_errors(pool);
+	error = disk_maintenance_export(pool, error);
+
+	if (error == 0)
+		error = permit_disk_writes();
+	if (error == 0)
+		error = disk_maintenance_import(pool, config, B_FALSE);
+	if (error == 0)
+		error = check_disk_pool(pool);
+	if (error == 0)
+		error = check_disk_io_errors(pool);
+	if (error == 0)
+		error = check_disk_descriptors(B_FALSE);
+	if (error == 0) {
+		fprintf(stderr, "%s: destroying the verified pool on four disks\n", pool);
+		error = spa_destroy(pool);
+		if (error == 0) {
+			pool_name[0] = '\0';
+			recovery_pending = B_FALSE;
+		}
+	}
+	error = disk_maintenance_export(pool, error);
+	nvlist_free(config);
+	if (pool_name[0] == '\0')
+		forget_all_files();
+	pthread_mutex_unlock(&pool_lock);
 	return (error);
 }
 

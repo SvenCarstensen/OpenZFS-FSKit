@@ -728,6 +728,28 @@ typedef NS_ENUM(NSInteger, PoolSource) {
 	[self setState:HostIdle status:status];
 	[_window makeKeyAndOrderFront:nil];
 	[NSApp activate];
+
+#ifndef ZFS_FSKIT_ACTIVATOR_TESTING
+	NSFileManager *files = NSFileManager.defaultManager;
+	NSURL *installed = [files.homeDirectoryForCurrentUser.URLByResolvingSymlinksInPath
+	    URLByAppendingPathComponent:@"Applications/ZFSFSKit.app" isDirectory:YES];
+	NSURL *bundle = NSBundle.mainBundle.bundleURL.URLByResolvingSymlinksInPath;
+	if ([bundle.path isEqualToString:installed.path]) {
+		NSURL *menu = [installed URLByAppendingPathComponent:
+		    @"Contents/Helpers/OpenZFSMenu.app" isDirectory:YES];
+		BOOL isDirectory = NO;
+		if ([files fileExistsAtPath:menu.path isDirectory:&isDirectory] &&
+		    isDirectory && [menu.path isEqualToString:menu.URLByResolvingSymlinksInPath.path]) {
+			NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
+			configuration.activates = NO;
+			configuration.addsToRecentItems = NO;
+			configuration.promptsUserIfNeeded = NO;
+			configuration.allowsRunningApplicationSubstitution = NO;
+			[NSWorkspace.sharedWorkspace openApplicationAtURL:menu
+			    configuration:configuration completionHandler:nil];
+		}
+	}
+#endif
 }
 
 - (void)controlTextDidChange:(NSNotification *)notification

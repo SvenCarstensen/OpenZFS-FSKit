@@ -52,7 +52,7 @@ private func validSize(_ size: Int64) -> Bool {
     size >= 64 * 1024 * 1024 && size.isMultiple(of: 4096)
 }
 
-private struct PoolRecord: Codable {
+private struct PoolRecord: Codable, Equatable {
     let pool: String
     let members: [String]
     let sizes: [Int64]
@@ -64,6 +64,30 @@ private struct PoolRecord: Codable {
             throw CLIError("Ungültiger Poolname, ungültige GUID oder ungültige Partitionsgrößen in pool.json.")
         }
         return PoolRecord(pool: name, members: try validatedMembers(members), sizes: sizes, guid: String(guid))
+    }
+}
+
+private struct PendingReplacement: Codable, Equatable {
+    let original: PoolRecord
+    let target: PoolRecord
+    let slot: Int
+
+    var oldUUID: String { original.members[slot] }
+    var newUUID: String { target.members[slot] }
+    var brokerArguments: [String] {
+        [String(slot + 1), oldUUID, original.guid, String(original.sizes[slot])]
+    }
+
+    func checked(for name: String) throws -> PendingReplacement {
+        let original = try original.checked(for: name)
+        let target = try target.checked(for: name)
+        guard original.members.indices.contains(slot), original.guid == target.guid,
+              !original.members.contains(target.members[slot]), target.sizes[slot] >= original.sizes[slot],
+              original.members.indices.filter({ original.members[$0] != target.members[$0] }) == [slot],
+              original.sizes.indices.allSatisfy({ $0 == slot || original.sizes[$0] == target.sizes[$0] }) else {
+            throw CLIError("Die Wiederanlaufdatei für \(name) enthält keinen gültigen SSD-Austausch.")
+        }
+        return PendingReplacement(original: original, target: target, slot: slot)
     }
 }
 
@@ -89,6 +113,7 @@ private struct PoolStore {
     private let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
     private let base = "OpenZFS-FSKit"
     private let config = "pool.json"
+    private let pending = "replace-pending.json"
 
     @discardableResult
     private func check(_ descriptor: Descriptor, name: String, file: Bool = false,
@@ -150,16 +175,37 @@ private struct PoolStore {
                 return names.sorted()
             }
             let name = stringFromCField(entry.pointee.d_name)
-            if validPool(name) { names.append(name) }
+            guard validPool(name) else { continue }
+            let poolFD: Descriptor
+            do {
+                poolFD = try Descriptor(openat(baseFD.fd, name, directoryFlags), path: name)
+            } catch let error as FileError where [ENOENT, ENOTDIR, ELOOP].contains(error.code) {
+                continue
+            }
+            var info = stat()
+            if fstatat(poolFD.fd, config, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+                try check(poolFD, name: name, privateMode: 0o700)
+                names.append(name)
+            } else if errno != ENOENT {
+                throw FileError("\(name)/\(config)")
+            }
         }
     }
 
     func read(_ name: String) throws -> PoolRecord {
-        let baseFD = try baseDirectory()
-        let poolFD = try directory(name, under: baseFD, create: false, privateMode: true)
+        try read(name, in: poolDirectory(name))
+    }
+
+    private func poolDirectory(_ name: String, create: Bool = false) throws -> Descriptor {
+        let baseFD = try baseDirectory(create: create)
+        return try directory(name, under: baseFD, create: create, privateMode: true)
+    }
+
+    func read(_ name: String, in poolFD: Descriptor) throws -> PoolRecord {
         let path = "\(name)/\(config)"
         let file = try Descriptor(openat(poolFD.fd, config, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), path: path)
-        return try decode(file, path: path, maxSize: 4096, privateMode: 0o600).checked(for: name)
+        let record: PoolRecord = try decode(file, path: path, maxSize: 4096, privateMode: 0o600)
+        return try record.checked(for: name)
     }
 
     func importRecord(from path: String) throws -> PoolRecord {
@@ -170,41 +216,144 @@ private struct PoolStore {
         }
         let flags = O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC
         let file = try Descriptor(open(path, flags), path: path)
-        let record = try decode(file, path: path, maxSize: 16 * 1024)
+        let record: PoolRecord = try decode(file, path: path, maxSize: 16 * 1024)
         return try record.checked(for: record.pool)
     }
 
-    private func decode(_ file: Descriptor, path: String, maxSize: Int, privateMode: mode_t? = nil) throws -> PoolRecord {
+    private func decode<Value: Decodable>(_ file: Descriptor, path: String, maxSize: Int,
+                                           privateMode: mode_t? = nil) throws -> Value {
         let info = try check(file, name: path, file: true, privateMode: privateMode)
         guard info.st_size <= maxSize else { throw CLIError("Die Datei ist größer als \(maxSize) Byte: \(path)") }
         let handle = FileHandle(fileDescriptor: file.fd, closeOnDealloc: false)
         defer { withExtendedLifetime(file) {} }
         guard let data = try handle.read(upToCount: maxSize + 1), data.count <= maxSize,
-              let pool = try? JSONDecoder().decode(PoolRecord.self, from: data) else {
+              let value = try? JSONDecoder().decode(Value.self, from: data) else {
             throw CLIError("Ungültiges JSON in \(path).")
         }
-        return pool
+        return value
     }
 
     func write(_ record: PoolRecord) throws {
         let oldMask = umask(0o077)
         defer { umask(oldMask) }
-        let baseFD = try baseDirectory(create: true)
-        let poolFD = try directory(record.pool, under: baseFD, create: true, privateMode: true)
+        let poolFD = try poolDirectory(record.pool, create: true)
+        try write(record, to: config, in: poolFD, exclusively: true)
+    }
+
+    func lockReplacement(_ name: String, shared: Bool) throws -> Descriptor {
+        let poolFD: Descriptor
+        do { poolFD = try poolDirectory(name) }
+        catch let error as FileError where error.code == ENOENT {
+            throw CLIError("\(name) ist auf diesem Mac nicht registriert.")
+        }
+        let mode = shared ? LOCK_SH : LOCK_EX
+        guard flock(poolFD.fd, mode | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { throw CLIError("Für \(name) läuft bereits eine Pool-Operation.") }
+            throw FileError(name)
+        }
+        return poolFD
+    }
+
+    func lockRegistrations(create: Bool = false) throws -> Descriptor {
+        let baseFD = try baseDirectory(create: create)
+        guard flock(baseFD.fd, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { throw CLIError("Die Pool-Registrierungen werden gerade geändert.") }
+            throw FileError(base)
+        }
+        return baseFD
+    }
+
+    func pendingReplacement(_ name: String, in poolFD: Descriptor) throws -> PendingReplacement? {
+        let path = "\(name)/\(pending)"
+        let file: Descriptor
+        do {
+            file = try Descriptor(openat(poolFD.fd, pending, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), path: path)
+        } catch let error as FileError where error.code == ENOENT { return nil }
+        let value: PendingReplacement = try decode(file, path: path, maxSize: 8192, privateMode: 0o600)
+        return try value.checked(for: name)
+    }
+
+    func savePending(_ value: PendingReplacement, in poolFD: Descriptor) throws {
+        try write(value, to: pending, in: poolFD, exclusively: true, durable: true)
+    }
+
+    func syncPending(in poolFD: Descriptor) throws {
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let file = try Descriptor(openat(poolFD.fd, pending, flags), path: pending)
+        try check(file, name: pending, file: true, privateMode: 0o600)
+        guard fsync(poolFD.fd) == 0, fcntl(file.fd, F_FULLFSYNC) == 0 else { throw FileError(pending) }
+    }
+
+    func describedMembers(_ name: String) throws -> [String] {
+        let poolFD = try poolDirectory(name)
+        let record = try read(name, in: poolFD)
+        return record.members + (try pendingReplacement(name, in: poolFD)?.target.members ?? [])
+    }
+
+    func finishReplacement(_ value: PendingReplacement, in poolFD: Descriptor) throws {
+        let name = value.original.pool
+        try requireCurrentDirectory(name, poolFD)
+        let current = try read(name, in: poolFD)
+        guard try pendingReplacement(name, in: poolFD) == value, current == value.original || current == value.target else {
+            throw CLIError("Die Registrierung von \(name) wurde während des Austauschs geändert.")
+        }
+        if current == value.original {
+            try write(value.target, to: config, in: poolFD, exclusively: false, durable: true) {
+                try requireCurrentRecord(value.original, in: poolFD)
+            }
+        }
+        guard unlinkat(poolFD.fd, pending, 0) == 0, fsync(poolFD.fd) == 0 else {
+            throw FileError("\(name)/\(pending)")
+        }
+    }
+
+    func disable(_ record: PoolRecord, in poolFD: Descriptor) throws {
+        try requireCurrentRecord(record, in: poolFD)
+        let archived = "pool.destroyed-\(UUID().uuidString).json"
+        guard renameatx_np(poolFD.fd, config, poolFD.fd, archived, UInt32(RENAME_EXCL)) == 0,
+              fsync(poolFD.fd) == 0 else { throw FileError("\(record.pool)/\(config)") }
+    }
+
+    func requireCurrentRecord(_ record: PoolRecord, in poolFD: Descriptor) throws {
+        try requireCurrentDirectory(record.pool, poolFD)
+        guard try read(record.pool, in: poolFD) == record else {
+            throw CLIError("Die Registrierung von \(record.pool) wurde während der Pool-Operation geändert.")
+        }
+    }
+
+    private func requireCurrentDirectory(_ name: String, _ poolFD: Descriptor) throws {
+        let original = try poolFD.info(name)
+        let current = try poolDirectory(name).info(name)
+        guard original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
+            throw CLIError("Das Registrierungsverzeichnis von \(name) wurde geändert.")
+        }
+    }
+
+    private func write<Value: Encodable>(_ value: Value, to name: String, in poolFD: Descriptor,
+                                         exclusively: Bool, durable: Bool = false, beforeRename: () throws -> Void = {}) throws {
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         let staging = ".pool-\(UUID().uuidString)"
-        let flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW
-        let fd = try Descriptor(openat(poolFD.fd, staging, flags, 0o600), path: staging)
+        let createFlags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW
+        let fd = try Descriptor(openat(poolFD.fd, staging, createFlags, 0o600), path: staging)
         defer { unlinkat(poolFD.fd, staging, 0) }
         try check(fd, name: staging, file: true, privateMode: 0o600)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let handle = FileHandle(fileDescriptor: fd.fd, closeOnDealloc: false)
         defer { withExtendedLifetime(fd) {} }
-        try handle.write(contentsOf: encoder.encode(record) + Data([10]))
+        try handle.write(contentsOf: encoder.encode(value) + Data([10]))
         try handle.synchronize()
-        guard renameatx_np(poolFD.fd, staging, poolFD.fd, config, UInt32(RENAME_EXCL)) == 0 else {
-            if errno == EEXIST { throw CLIError("\(record.pool) ist bereits registriert.") }
-            throw FileError("\(record.pool)/\(config)")
+        try beforeRename()
+        let result = exclusively
+            ? renameatx_np(poolFD.fd, staging, poolFD.fd, name, UInt32(RENAME_EXCL))
+            : renameat(poolFD.fd, staging, poolFD.fd, name)
+        guard result == 0 else {
+            if errno == EEXIST { throw CLIError("Der Pool ist bereits registriert oder hat einen offenen Austausch.") }
+            throw FileError(name)
+        }
+        if durable {
+            guard fsync(poolFD.fd) == 0, fcntl(fd.fd, F_FULLFSYNC) == 0 else { throw FileError(name) }
         }
     }
 }
@@ -253,6 +402,9 @@ private struct BrokerStatus {
     let available: UInt64
     let used: UInt64
     let output: String
+    let healthy: Bool
+    let healthySurvivors: Bool
+    let completedScrub: Bool
 
     init(_ data: Data, pool: String) throws {
         guard let output = String(data: data, encoding: .utf8) else {
@@ -275,6 +427,24 @@ private struct BrokerStatus {
         self.available = available
         self.used = used
         self.output = output
+        let rows = lines.dropFirst().dropLast().map { $0.split(separator: " ") }
+        let parity = rows.filter { $0.first == "raidz" }
+        let leaves = rows.filter { $0.first == "disk" }
+        let healthyLeaves = leaves.filter { Self.clean($0, state: "ONLINE") && $0.count == 6 && $0[1] != "-" }
+        healthy = parity.count == 1 && leaves.count == 4 && healthyLeaves.count == 4 &&
+            Self.clean(root, state: "ONLINE") && Self.clean(parity[0], state: "ONLINE") &&
+            Set(healthyLeaves.map { $0[1] }).count == 4
+        let missing = leaves.filter { $0.count == 6 && $0[1] == "-" && $0[2] == "UNAVAIL" }
+        healthySurvivors = parity.count == 1 && leaves.count == 4 && missing.count == 1 && healthyLeaves.count == 3 &&
+            Self.clean(root, state: "DEGRADED") && Self.clean(parity[0], state: "DEGRADED") &&
+            Set(healthyLeaves.map { $0[1] }).count == 3
+        let scans = rows.filter { $0.first == "scan" }
+        completedScrub = scans.count == 1 && scans[0].count == 5 && scans[0][1] == "scrub" &&
+            scans[0][2] == "finished" && scans[0][3] == "errors=0"
+    }
+
+    private static func clean(_ row: [Substring], state: Substring) -> Bool {
+        row.count >= 5 && row[row.count - 4] == state && Array(row.suffix(3)) == ["read=0", "write=0", "checksum=0"]
     }
 }
 
@@ -449,15 +619,17 @@ private struct Runtime {
         return data
     }
 
-    func memberSizes(_ members: [String]) throws -> [Int64] {
+    func memberSizes(_ members: [String], absent: String? = nil) throws -> [Int64] {
         let data = try run(diskutil, arguments: ["list", "-plist"])
         let inventory = try PropertyListDecoder().decode(Inventory.self, from: data)
         var sizes: [String: Int64] = [:]
         var parents: Set<String> = []
-        for disk in inventory.AllDisksAndPartitions where disk.Content == "GUID_partition_scheme" {
+        for disk in inventory.AllDisksAndPartitions {
             for part in disk.Partitions ?? [] {
-                guard let raw = part.DiskUUID, let uuid = memberUUID(raw), members.contains(uuid) else { continue }
-                guard sizes[uuid] == nil, parents.insert(disk.DeviceIdentifier).inserted,
+                guard let raw = part.DiskUUID, let uuid = memberUUID(raw) else { continue }
+                if uuid == absent { throw CLIError("Die ausgefallene GPT-Partition \(uuid) ist noch verbunden.") }
+                guard members.contains(uuid) else { continue }
+                guard disk.Content == "GUID_partition_scheme", sizes[uuid] == nil, parents.insert(disk.DeviceIdentifier).inserted,
                       let size = part.Size, validSize(size),
                       ["6A898CC3-1DD2-11B2-99A6-080020736631", "ZFS", "APPLE_ZFS"].contains(part.Content?.uppercased()) else {
                     throw CLIError("Widersprüchliche GPT-Partitionsdaten für \(uuid).")
@@ -498,10 +670,10 @@ private struct Commands {
     }
 
     private func broker(_ operation: String, pool: String, members: [String],
-                        extra: [String] = [], capture: Bool = true) throws -> Data {
+                        options: [String] = [], extra: [String] = [], capture: Bool = true) throws -> Data {
         let broker = try tools.url(for: "disks")
         try tools.checkBroker(broker)
-        return try runtime.run(runtime.sudo, arguments: ["--", broker.path, operation, pool] + members + extra,
+        return try runtime.run(runtime.sudo, arguments: ["--", broker.path] + options + [operation, pool] + members + extra,
                                capture: capture)
     }
 
@@ -510,7 +682,11 @@ private struct Commands {
     }
 
     private func inspect(_ record: PoolRecord) throws -> BrokerStatus {
-        let status = try inspect(record.pool, members: record.members)
+        try inspect(record, members: record.members)
+    }
+
+    private func inspect(_ record: PoolRecord, members: [String]) throws -> BrokerStatus {
+        let status = try inspect(record.pool, members: members)
         guard String(status.guid) == record.guid else {
             throw CLIError("Die gelesene GUID stimmt nicht mit der gespeicherten GUID von \(record.pool) überein.")
         }
@@ -540,13 +716,17 @@ private struct Commands {
         try register(name: record.pool, members: record.members, expected: record)
     }
 
-    private func register(name: String, members: [String], expected: PoolRecord? = nil) throws {
-        do {
-            _ = try store.read(name)
-            throw CLIError("\(name) ist bereits registriert.")
-        } catch let error as FileError where error.code == ENOENT {
-            // No local registration yet. A concurrent registration still cannot be overwritten.
+    func inspectLocal(_ args: [String]) throws {
+        guard args.count == 1, validPool(args[0]) else {
+            throw CLIError("Verwende zfs-fskit inspect POOL.", status: 2)
         }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try FileHandle.standardOutput.write(contentsOf: encoder.encode(record(args[0])) + Data([10]))
+    }
+
+    private func register(name: String, members: [String], expected: PoolRecord? = nil) throws {
+        try requireUnregistered(name)
         try requireUnmounted(name)
         let sizes = try runtime.memberSizes(members)
         let status: BrokerStatus
@@ -561,8 +741,170 @@ private struct Commands {
         guard try runtime.memberSizes(members) == sizes else {
             throw CLIError("Die GPT-Partitionsgrößen haben sich während der Prüfung geändert.")
         }
+        let lock = try store.lockRegistrations(create: true)
+        defer { withExtendedLifetime(lock) {} }
         try store.write(PoolRecord(pool: name, members: members, sizes: sizes, guid: String(status.guid)))
         print("\(name) wurde lokal registriert (GUID \(status.guid)).")
+    }
+
+    private func requireUnregistered(_ name: String) throws {
+        do {
+            _ = try store.read(name)
+            throw CLIError("\(name) ist bereits registriert.")
+        } catch let error as FileError where error.code == ENOENT {
+            // The final write also refuses to overwrite an existing registration.
+        }
+    }
+
+    private func requireUnclaimed(_ members: [String], except: String? = nil) throws {
+        let requested = Set(members)
+        for name in try store.names() where name != except {
+            if !requested.isDisjoint(with: try store.describedMembers(name)) {
+                throw CLIError("Mindestens eine der angegebenen Partitionen gehört bereits zu \(name).")
+            }
+        }
+    }
+
+    func create(_ args: [String]) throws {
+        guard args.count == 6, validPool(args[0]), args[5] == "--confirm-create" else {
+            throw CLIError("Verwende zfs-fskit zpool create POOL UUID1 UUID2 UUID3 UUID4 --confirm-create.", status: 2)
+        }
+        let name = args[0]
+        let members = try validatedMembers(Array(args[1...4]))
+        try requireUnmounted(name)
+        let lock = try store.lockRegistrations(create: true)
+        defer { withExtendedLifetime(lock) {} }
+        try requireUnregistered(name)
+        try requireUnclaimed(members)
+        let sizes = try runtime.memberSizes(members)
+        _ = try broker("create", pool: name, members: members, options: ["--confirm-destroy"], capture: false)
+        do {
+            let status = try inspect(name, members: members)
+            guard status.healthy, try runtime.memberSizes(members) == sizes else {
+                throw CLIError("Der angelegte Pool konnte nicht mit vier gesunden Mitgliedern bestätigt werden.")
+            }
+            try store.write(PoolRecord(pool: name, members: members, sizes: sizes, guid: String(status.guid)))
+        } catch {
+            writeNotice("Die Anlage wurde ausgeführt. Prüfe den Pool und nutze register zur Übernahme, falls nötig.")
+            throw error
+        }
+        print("\(name) wurde angelegt und lokal registriert.")
+    }
+
+    func destroy(_ args: [String]) throws {
+        guard args.count == 3, validPool(args[0]), args[1] == "--confirm-destroy-pool",
+              let guid = decimal(args[2][...]), guid != 0 else {
+            throw CLIError("Verwende zfs-fskit zpool destroy POOL --confirm-destroy-pool EXPECTED_GUID.", status: 2)
+        }
+        let name = args[0]
+        try requireUnmounted(name)
+        let poolFD = try store.lockReplacement(name, shared: false)
+        let lock = try store.lockRegistrations()
+        defer { withExtendedLifetime((poolFD, lock)) {} }
+        let record = try store.read(name, in: poolFD)
+        guard try store.pendingReplacement(name, in: poolFD) == nil else {
+            throw CLIError("Für \(name) liegt noch ein offener SSD-Austausch vor.")
+        }
+        guard String(guid) == record.guid else { throw CLIError("Die bestätigte Pool-GUID stimmt nicht mit der Registrierung überein.") }
+        guard try runtime.memberSizes(record.members) == record.sizes, try inspect(record).healthy else {
+            throw CLIError("Zum Löschen müssen alle vier registrierten Mitglieder mit erwarteter Größe und ONLINE ohne Gerätefehler vorliegen.")
+        }
+        try requireUnmounted(name)
+        try store.requireCurrentRecord(record, in: poolFD)
+        _ = try broker("destroy", pool: name, members: record.members, options: ["--confirm-destroy-pool"],
+                       extra: [record.guid], capture: false)
+        do { try store.disable(record, in: poolFD) }
+        catch {
+            writeNotice("Der Pool wurde gelöscht. Die lokale Registrierung konnte nicht deaktiviert werden.")
+            throw error
+        }
+        print("\(name) wurde gelöscht und die lokale Registrierung archiviert.")
+    }
+
+    func replace(_ args: [String]) throws {
+        guard (3...4).contains(args.count), validPool(args[0]), let old = memberUUID(args[1]),
+              let new = memberUUID(args[2]), old != new else { throw replacementUsage }
+        let mode = args.count == 4 ? args[3] : ""
+        guard ["", "--confirm-replace", "--finalize"].contains(mode) else { throw replacementUsage }
+        let name = args[0]
+        try requireUnmounted(name)
+        let poolFD = try store.lockReplacement(name, shared: mode.isEmpty)
+        defer { withExtendedLifetime(poolFD) {} }
+        let current = try store.read(name, in: poolFD)
+        let pending = try store.pendingReplacement(name, in: poolFD)
+        if let pending, pending.oldUUID != old || pending.newUUID != new {
+            throw CLIError("Für \(name) liegt ein anderer offener SSD-Austausch vor. Prüfe die Wiederanlaufdatei.")
+        }
+        if mode == "--finalize" {
+            guard let pending, current == pending.original || current == pending.target else {
+                throw CLIError("Es gibt keine passende Wiederanlaufdatei für die aktuelle Registrierung.")
+            }
+            try finalize(pending, in: poolFD)
+            return
+        }
+        guard let slot = current.members.firstIndex(of: old), !current.members.contains(new) else {
+            throw CLIError("Die alte GPT-UUID muss zur aktuellen Registrierung gehören. Die neue muss frei sein. Nutze bei offenem Austausch --finalize.")
+        }
+        var targetMembers = current.members
+        targetMembers[slot] = new
+        let sizes = try runtime.memberSizes(targetMembers, absent: old)
+        guard sizes[slot] >= current.sizes[slot] else {
+            throw CLIError("Die Ersatzpartition ist zu klein. Erforderlich sind mindestens \(current.sizes[slot]) Byte.")
+        }
+        guard sizes.indices.allSatisfy({ $0 == slot || sizes[$0] == current.sizes[$0] }) else {
+            throw CLIError("Die Partitionsgrößen der drei verbliebenen Mitglieder stimmen nicht mit der Registrierung überein.")
+        }
+        let target = PoolRecord(pool: name, members: targetMembers, sizes: sizes, guid: current.guid)
+        let plan = try PendingReplacement(original: current, target: target, slot: slot).checked(for: name)
+        guard pending == nil || pending == plan else {
+            throw CLIError("Die aktuelle Gerätebelegung stimmt nicht mit dem offenen SSD-Austausch überein.")
+        }
+        try requireUnclaimed([new], except: name)
+        var surviving = current.members
+        surviving[slot] = "-"
+        guard try inspect(current, members: surviving).healthySurvivors else {
+            throw CLIError("Der Pool muss genau ein fehlendes Mitglied und drei fehlerfreie ONLINE-Mitglieder haben.")
+        }
+        _ = try broker("plan-rebuild", pool: name, members: targetMembers, extra: plan.brokerArguments)
+        if mode.isEmpty {
+            print("Austauschplan für \(name) geprüft (Slot \(slot + 1), mindestens \(current.sizes[slot]) Byte).")
+            print("Führe denselben Aufruf mit --confirm-replace aus, um den Wiederaufbau zu starten.")
+            return
+        }
+        try requireUnmounted(name)
+        do {
+            let registry = try store.lockRegistrations()
+            defer { withExtendedLifetime(registry) {} }
+            try requireUnclaimed([new], except: name)
+            try store.requireCurrentRecord(current, in: poolFD)
+            if pending == nil { try store.savePending(plan, in: poolFD) }
+            else { try store.syncPending(in: poolFD) }
+        }
+        do {
+            _ = try broker("rebuild", pool: name, members: targetMembers, options: ["--confirm-replace"],
+                           extra: plan.brokerArguments, capture: false)
+            try finalize(plan, in: poolFD)
+        } catch {
+            writeNotice("Die Wiederanlaufdatei bleibt erhalten. Prüfe den Austausch mit demselben Aufruf und --finalize.")
+            throw error
+        }
+    }
+
+    private func finalize(_ plan: PendingReplacement, in poolFD: Descriptor) throws {
+        let name = plan.original.pool
+        guard try runtime.memberSizes(plan.target.members, absent: plan.oldUUID) == plan.target.sizes else {
+            throw CLIError("Die ermittelten GPT-Partitionsgrößen stimmen nicht mit dem geprüften Austauschplan überein.")
+        }
+        let status = try inspect(plan.target)
+        guard status.healthy, status.completedScrub else {
+            throw CLIError("Der Wiederaufbau ist noch nicht bestätigt. Erforderlich sind vier ONLINE-Mitglieder ohne Gerätefehler und ein abgeschlossener fehlerfreier Scrub.")
+        }
+        try requireUnmounted(name)
+        let registry = try store.lockRegistrations()
+        defer { withExtendedLifetime(registry) {} }
+        try requireUnclaimed([plan.newUUID], except: name)
+        try store.finishReplacement(plan, in: poolFD)
+        print("Der Wiederaufbau von \(name) wurde geprüft und die lokale Registrierung aktualisiert.")
     }
 
     func mountInstructions(_ args: [String]) throws {
@@ -664,15 +1006,27 @@ private func shellArgument(_ argument: String) -> String {
     "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
 
+private var replacementUsage: CLIError {
+    CLIError("Verwende zfs-fskit zpool replace POOL OLD_UUID NEW_UUID [--confirm-replace | --finalize].", status: 2)
+}
+
+private func writeNotice(_ message: String) {
+    FileHandle.standardError.write(Data("zfs-fskit: \(message)\n".utf8))
+}
+
 private let help = """
 ZFSFSKit-Kommandozeile für bestehende TerraMaster-Pools
 
   zfs-fskit register POOL UUID1 UUID2 UUID3 UUID4
   zfs-fskit register-config DATEI
   zfs-fskit mount-instructions POOL
+  zfs-fskit inspect POOL     Lokale Registrierung als JSON ausgeben
   zpool status [POOL]        Pool prüfen oder aktive FSKit-Einhängung anzeigen
   zpool list [POOL]          Pool-GUID und geprüfte Gesundheit anzeigen
   zpool scrub POOL           Offline-Scrub ausführen und auf Abschluss warten
+  zpool create POOL UUID1 UUID2 UUID3 UUID4 --confirm-create
+  zpool destroy POOL --confirm-destroy-pool EXPECTED_GUID
+  zpool replace POOL OLD_UUID NEW_UUID [--confirm-replace | --finalize]
   zfs list [POOL]            Wurzel-Dataset anzeigen
   zfs snapshot POOL@NAME     Snapshot des Offline-Wurzel-Datasets erstellen
 
@@ -685,6 +1039,10 @@ Terminalbefehle zum Starten des Dienstes und zum Einhängen eines registrierten 
 Scrub und Snapshot vergleichen die
 GUID vor einem getrennten Schreibaufruf. Der Broker bindet diese GUID dabei nicht an
 den Schreibaufruf. Lasse die Datenträger bis zum Abschluss angeschlossen.
+replace prüft ohne Zusatz die drei verbliebenen Mitglieder und die leere
+Ersatzpartition. --confirm-replace startet den Wiederaufbau. Nach einer
+Unterbrechung kann --finalize einen gesunden Pool mit abgeschlossenem Scrub
+nachträglich lokal registrieren.
 
   zfs-fskit disks …         Datenträgerbroker als aktueller Benutzer aufrufen
   zfs-fskit pool …          Nativen Pool-Dienst aufrufen
@@ -707,6 +1065,15 @@ private func compatible(_ tool: String, args: [String], commands: Commands) thro
     case "zpool scrub":
         guard args.count == 2, validPool(args[1]) else { break }
         try commands.mutate("scrub", name: args[1])
+        return 0
+    case "zpool create":
+        try commands.create(Array(args.dropFirst()))
+        return 0
+    case "zpool destroy":
+        try commands.destroy(Array(args.dropFirst()))
+        return 0
+    case "zpool replace":
+        try commands.replace(Array(args.dropFirst()))
         return 0
     case "zfs snapshot":
         guard args.count == 2 else { break }
@@ -741,6 +1108,7 @@ private func main() throws -> Int32 {
     switch command {
     case "register": try commands.register(tail)
     case "register-config": try commands.registerConfig(tail)
+    case "inspect": try commands.inspectLocal(tail)
     case "mount-instructions": try commands.mountInstructions(tail)
     case "zpool", "zfs": return try compatible(command, args: tail, commands: commands)
     case "disks", "pool", "files", "host": try commands.tools.exec(command, arguments: tail)
@@ -764,7 +1132,7 @@ private func reportError(_ error: Error) -> Int32 {
         message = error.localizedDescription
         status = 1
     }
-    FileHandle.standardError.write(Data("zfs-fskit: \(message)\n".utf8))
+    writeNotice(message)
     return status
 }
 

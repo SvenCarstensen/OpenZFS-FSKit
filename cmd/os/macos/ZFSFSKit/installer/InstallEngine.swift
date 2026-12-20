@@ -70,6 +70,18 @@ enum InstallEngine {
                 let allowed = [destination.path, payload.path]
                 for app in registered + [standard] where !allowed.contains(app.standardizedFileURL.path) {
                     if try FileEntry.at(app) != nil {
+                        // Launch Services also lists the copy inside a downloaded
+                        // installer. It cannot be used as an installed host.
+                        let parent = app.deletingLastPathComponent()
+                        let outer = parent.deletingLastPathComponent().deletingLastPathComponent()
+                        if parent.lastPathComponent == "Helpers",
+                           parent.deletingLastPathComponent().lastPathComponent == "Contents",
+                           outer.pathExtension == "app",
+                           Bundle(url: outer)?.bundleIdentifier == id + ".installer",
+                           let code = try? SignedCode(outer, label: "OpenZFS Installer"),
+                           (try? code.channel(team: team)) != nil {
+                            continue
+                        }
                         throw InstallerError(.otherApp)
                     }
                 }
@@ -114,6 +126,9 @@ enum InstallEngine {
         try SignedCode(broker, label: EngineMessage.deviceHelper.text(language)).verify(
             team: team, channel: channel, identifier: "\(id).pool.disks")
         if expectedChannel != nil {
+            let menu = contents.appendingPathComponent("Helpers/OpenZFSMenu.app")
+            try SignedCode(menu, label: "OpenZFS Menu").verify(
+                team: team, channel: channel, identifier: "\(id).menu")
             for tool in InstallTransaction.cliTools.prefix(2) {
                 try SignedCode(app.appendingPathComponent(tool.path), label: tool.name)
                     .verify(team: team, channel: channel)
@@ -148,14 +163,14 @@ enum InstallEngine {
     private static func checkInactive(id: String) throws {
         for app in NSWorkspace.shared.runningApplications {
             if let runningID = app.bundleIdentifier,
-               [id, "\(id).fsext", "\(id).pool"].contains(runningID) {
+               [id, "\(id).fsext", "\(id).pool", "\(id).menu"].contains(runningID) {
                 throw InstallerError(.runningApp)
             }
         }
         // Terminal-launched services do not have to appear in NSWorkspace.
         let tasks = try run("/bin/ps", ["-A", "-o", "comm="],
                             message: .checkProcesses)
-        let names = Set(["ZFSFSKit", "ZFSFSKitActivator", "zfs-fskit-pool", "zfs-fskit-disks"])
+        let names = Set(["ZFSFSKit", "ZFSFSKitActivator", "OpenZFSMenu", "zfs-fskit-pool", "zfs-fskit-disks"])
         for task in String(decoding: tasks, as: UTF8.self).split(separator: "\n") {
             let executable = URL(fileURLWithPath: task.trimmingCharacters(in: .whitespaces))
             if names.contains(executable.lastPathComponent) {

@@ -1,126 +1,97 @@
 # OpenZFS FSKit installer
 
-For Apple silicon on macOS 27 or later. This is experimental software.
-Keep independent backups and use disposable data for testing. The application
-uses FSKit and a user-space service. Installation does not change startup
-security, install a kernel extension, partition disks or import a pool.
+OpenZFS FSKit 2.4.1 (build 2415) runs on Apple silicon with macOS 27 or later.
+The experimental installer uses FSKit and a user-space pool service. Keep independent
+backups and use disposable data for testing.
 
-## On the receiving Mac
+## Install and connect
 
-1. Open **OpenZFS Installer**. It uses the first supported language in
-   macOS preferences (German, English, French or Spanish) and defaults to
-   English. The first page also offers a language picker.
-2. Select the app, optional command-line tools and optional zsh PATH update.
-   The installer checks the signatures, profiles, destination, running apps
-   and mounts before copying into `~/Applications/ZFSFSKit.app`. For an
-   upgrade, first eject the volume, wait for export and quit the running app.
-3. Launch the installed copy. Use **File System Extension Settings…** to
-   enable **OpenZFS Filesystem Extension**. Keep just one installed copy.
-4. To transfer an existing direct-device pool, read the matching guide
-   before connecting the SSDs. Keep the private registration file separate
-   from the distributable installer. Never initialize individual members.
-   The verified mount is registered under **Locations** in Finder. macOS
-   can classify a URL-based FSKit volume as nonlocal. The host checks the
-   mount identity before requesting a Finder entry and leaves global Finder
-   preferences alone. Finder's volume-list API is deprecated. If unavailable,
-   press Command-Shift-G in Finder and enter the returned mount path.
-5. After ejecting, wait for the service to export the pool successfully
-   before disconnecting any drive.
+1. Open **OpenZFS Installer.app**. The app and menu bar icon install per user in
+   `~/Applications/ZFSFSKit.app`. The command-line tools are selected by default.
+   Adding them to zsh’s PATH is optional. Before an upgrade, eject any mounted pool,
+   wait for export, and quit the installed app and its menu.
+2. The menu starts automatically after installation for the current login session.
+   After a later login, open the installed **OpenZFS FSKit** app to start the menu. In that app,
+   choose **File System Extension Settings…** and enable **OpenZFS Filesystem Extension**.
+3. Export an existing pool on its original Mac before moving the SSDs. Open the
+   OpenZFS menu bar icon, choose **Register existing pool…**, select your private
+   `pool.json`, and wait for registration to finish. Select the pool and choose **Mount…**.
+   The volume appears in Finder under **Locations**. If it is missing there, use
+   **Open in Finder** or enter the path shown in Terminal with Command-Shift-G.
+4. Keep the Terminal window opened by the menu running through authorization and
+   completion. For a menu-started mount, eject in Finder to end the session and
+   export automatically. Disconnect the enclosure after Terminal confirms export.
+
+The menu also provides status, scrub, root dataset snapshots, pool creation and
+destruction, and replacement of one failed SSD. Eject and wait for export before
+maintenance. A red dot signals that a check is needed. Use **Finalize replacement…**
+to check a pending replacement after an interruption. Rebuilds require explicit action
+and a replacement SSD with an empty GPT ZFS partition at least as large as the old one.
+This build supports RAIDZ1 pools created by this project. Physical pools require four
+supported SSDs in the supported TerraMaster enclosure.
 
 [Deutsch](Hinweise.txt) · [English](Readme.txt) · [Français](Lisez-moi.txt) · [Español](Leeme.txt)
 
-For a read-only check of the installer itself, run
-`"OpenZFS Installer.app/Contents/MacOS/OpenZFSInstaller" --check`.
-Add `--language de`, `en`, `fr` or `es` to check a specific translation.
+## Terminal
 
-## Terminal commands
+From the directory containing the installer, run as the receiving user. `--check`
+performs read-only preflight checks. `--install` installs the default app and CLI links
+without editing PATH, then opens the menu.
 
-The optional links live in `~/.local/bin`. Existing commands take priority.
-The installer skips both short names if either conflicts with an existing
-command. The explicit `zfs-fskit` forms work without the shortcuts.
+```sh
+installer='./OpenZFS Installer.app/Contents/MacOS/OpenZFSInstaller'
+"$installer" --check
+"$installer" --install
+```
+
+Optional links live in `~/.local/bin`. Use explicit `zfs-fskit` forms when an existing
+`zfs` or `zpool` command takes precedence. [Direct-device guide](../../../../../tests/fskit/DISKS.md)
 
 ```sh
 ~/.local/bin/zfs-fskit --help
 ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
-~/.local/bin/zfs-fskit mount-instructions TerraMas
-~/.local/bin/zfs-fskit zpool status TerraMas
-~/.local/bin/zfs-fskit zpool list
-~/.local/bin/zfs-fskit zfs list
+~/.local/bin/zfs-fskit register POOL UUID1 UUID2 UUID3 UUID4
+~/.local/bin/zfs-fskit inspect POOL
+~/.local/bin/zfs-fskit mount-instructions POOL
+~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID
+~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --confirm-replace
+~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --finalize
+~/.local/bin/zfs-fskit zpool create POOL UUID1 UUID2 UUID3 UUID4 --confirm-create
+~/.local/bin/zfs-fskit zpool destroy POOL --confirm-destroy-pool EXPECTED_GUID
 ```
 
-Registration checks the partition UUIDs, sizes and pool GUID against the
-attached drives. Direct device access requires local administrator approval.
-The compatibility commands cover these queries, offline `zpool scrub POOL`
-and offline `zfs snapshot POOL@NAME`. Mounted status reports the mount
-only. Offline operations check the stored GUID before invoking the device
-opener. Keep all drives connected throughout the operation. The opener
-does not repeat the stored GUID check inside the same mutating invocation.
+The CLI also supports `zpool status`, `zpool list`, `zpool scrub`, `zfs list` and
+`zfs snapshot POOL@NAME`. Mounted status reports the mount. Scrub and snapshot run
+with the pool offline after checking the stored GUID in a separate read-only call.
+Creation requires four empty GPT ZFS partitions. Replace and destroy pass the expected
+GUID to the device broker. For destroy, use the GUID from `inspect` and ensure all
+four members are healthy and offline. Destroy deletes the pool’s data and snapshots.
+For a manual `serve` session, eject first, then press Ctrl-C in the serving Terminal
+and wait for export.
 
-The bundle also includes `zfs-fskit-host`, `zfs-fskit-files`,
-`zfs-fskit-pool` and `zfs-fskit-disks`. See the
-[direct-device guide](../../../../../tests/fskit/DISKS.md) for restrictions.
+## Build and distribute
 
-## Build and verification
-
-Follow the [signing guide](../packaging/README.md) to set the seven local
-`FSKIT_*` signing variables, including the three profiles. Run from the
-repository root in a fresh source tree with the required Homebrew libraries.
+Build from a fresh checkout with Xcode’s macOS 27 SDK, Homebrew and Python 3.
+Use the seven local `FSKIT_*` variables in the [signing guide](../packaging/README.md).
 
 ```sh
 export MACOSX_DEPLOYMENT_TARGET=27.0
 ./scripts/fskit-build.sh
-make check-fskit
-make check-fskit-installer
+make check-fskit check-fskit-installer
+make clean
 make fskit-lab FSKIT_APP_GROUP="$FSKIT_SIGNING_GROUP"
 python3 -B scripts/fskit-installer.py --channel development --xcode-archive \
     --build-dir . --output-dir .local-build/installer
 ```
 
-A development DMG is restricted to devices included in all three profiles.
-The extra `Xcode` directory holds a private archive and automatic export
-settings. Never distribute the archive, signing logs or development profiles.
-An authorized account in Xcode can export a Developer ID build. The following
-command allows Xcode to manage signing assets with Apple.
+The development image requires the target Mac in all three signing profiles. The
+optional private `Xcode` directory contains the archive and export options for
+Xcode’s Developer ID workflow. For direct Developer ID distribution, use matching
+Developer ID credentials and `--channel developer-id --notary-profile "$NOTARY_PROFILE"`
+with a fresh output directory. This option submits the DMG and staples it after acceptance.
+With no notary profile the packager produces an unstapled local build.
 
-```sh
-d=.local-build/installer/Xcode
-xcrun xcodebuild -exportArchive -allowProvisioningUpdates \
-    -archivePath "$d/OpenZFS Installer.xcarchive" \
-    -exportOptionsPlist "$d/ExportOptions.plist" -exportPath "$d/Export"
-```
-
-Verify the host, extension, service, binaries, profiles and entitlements after
-export. For [notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
-with Xcode, use a copy of the export options with method `developer-id` and
-destination `upload`. Only perform this step with permission to submit to
-Apple. After acceptance, copy the exact submitted installer out of the
-archive's `Submissions` directory. Run the following in the staging directory.
-
-```sh
-installer="OpenZFS Installer.app"
-host="$installer/Contents/Helpers/ZFSFSKit.app"
-for app in "$host" "$installer"; do
-    xcrun stapler staple "$app" && xcrun stapler validate "$app" || exit 1
-    codesign --verify --deep --strict --all-architectures "$app" || exit 1
-    syspolicy_check distribution "$app" || exit 1
-done
-```
-
-Distribute the stapled installer app in a ZIP together with the four text
-guides, license notices and instructions for obtaining the matching source.
-Repeat the ticket, integrity and distribution checks after extracting the ZIP.
-
-With locally available Developer ID signing credentials, set the seven
-variables to the corresponding Developer ID identity, team and profiles.
-The following command signs the DMG and explicitly submits it to Apple
-using an existing notarytool keychain profile. It publishes only after Apple
-accepts the submission and the stapled ticket validates.
-
-```sh
-python3 -B scripts/fskit-installer.py --channel developer-id \
-    --notary-profile "$NOTARY_PROFILE" --build-dir . \
-    --output-dir .local-build/release
-```
-
-Omit `--notary-profile` for a local unstapled build. Each output directory
-should be new. No credentials or media-specific data belong in the repository.
+For ZIP distribution, staple and verify the submitted installer and its nested
+`ZFSFSKit.app` before archiving. Verify the extracted apps again. Distribute the four
+localized guides and license notices, and provide the exact matching source revision
+or source archive with the release. [Source tree](../../../../../README.md)

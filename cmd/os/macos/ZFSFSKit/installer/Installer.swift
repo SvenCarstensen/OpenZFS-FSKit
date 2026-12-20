@@ -13,6 +13,8 @@ enum InstallerEntry {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.first == "--check" {
             runCheck(Array(arguments.dropFirst()))
+        } else if arguments == ["--install"] {
+            runInstall()
         } else {
             OpenZFSInstaller.main()
         }
@@ -54,6 +56,28 @@ enum InstallerEntry {
         }
     }
 #else
+    // Explicit, per-user command-line install with the default components.
+    // It uses the same signed transaction as the GUI and never edits PATH.
+    private static func runInstall() {
+        do {
+            guard getuid() != 0, getuid() == geteuid() else { exit(2) }
+            let notes = try InstallEngine.install(includeCLI: true, updatePath: false) { _, step in
+                print(step)
+            }
+            notes.forEach { print($0) }
+            let menu = InstallEngine.destination.appendingPathComponent("Contents/Helpers/OpenZFSMenu.app")
+            let start = Process()
+            start.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            start.arguments = ["-g", menu.path]
+            try start.run()
+            start.waitUntilExit()
+            if start.terminationStatus != 0 { exit(3) }
+        } catch {
+            writeError(error.localizedDescription)
+            exit(1)
+        }
+    }
+
     private static func runCheck(_ arguments: [String]) {
         let language: InstallLanguage
         if arguments.isEmpty {
@@ -138,6 +162,10 @@ private enum InstallerStep: Int, CaseIterable {
     }
 }
 
+private enum MenuLaunchStatus {
+    case starting, launched, failed
+}
+
 @MainActor
 private final class InstallerModel: ObservableObject {
     @Published var language: InstallLanguage
@@ -152,6 +180,7 @@ private final class InstallerModel: ObservableObject {
     @Published private(set) var isInstalling = false
     @Published private(set) var preflightNotes: [String] = []
     @Published private(set) var installNotes: [String] = []
+    @Published private(set) var menuLaunchStatus: MenuLaunchStatus = .starting
     @Published private(set) var failure: String?
     @Published private(set) var progress = 0.0
     @Published private(set) var progressLabel = ""
@@ -250,16 +279,37 @@ private final class InstallerModel: ObservableObject {
         }
 
         Task {
-            defer { isInstalling = false }
             do {
                 installNotes = try await Task.detached(priority: .userInitiated) {
                     try InstallEngine.install(includeCLI: includeCLI, updatePath: updatePath, language: language, progress: reportProgress)
                 }.value
-                progress = 1
-                step = .complete
             } catch {
                 failure = error.localizedDescription
+                isInstalling = false
+                return
             }
+
+            isInstalling = false
+            progress = 1
+            step = .complete
+            await launchMenuBarApp()
+        }
+    }
+
+    private func launchMenuBarApp() async {
+        let url = InstallEngine.destination
+            .appendingPathComponent("Contents/Helpers/OpenZFSMenu.app", isDirectory: true)
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.addsToRecentItems = false
+        configuration.promptsUserIfNeeded = false
+        configuration.allowsRunningApplicationSubstitution = false
+
+        do {
+            let application = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            menuLaunchStatus = application.isTerminated ? .failed : .launched
+        } catch {
+            menuLaunchStatus = .failed
         }
     }
 }
@@ -351,6 +401,8 @@ private struct InstallerView: View {
                 .accessibilityHidden(true)
             Text(t(step.title))
                 .font(.system(size: 13, weight: current ? .semibold : .regular))
+                .lineLimit(1)
+                .minimumScaleFactor(0.90)
             Spacer(minLength: 0)
             if done {
                 Image(systemName: "checkmark")
@@ -558,17 +610,22 @@ private struct InstallerView: View {
 
     private var completePage: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 44, weight: .regular))
-                .foregroundStyle(palette.accent)
-                .accessibilityHidden(true)
-            heading(t(.installed), t(.installedDetail))
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 29))
+                    .foregroundStyle(palette.accent)
+                    .padding(.top, 4)
+                    .accessibilityHidden(true)
+                heading(t(.installed), t(.installedDetail))
+            }
 
             notice(
                 t(.enableExtension),
                 t(.enableExtensionDetail),
                 symbol: "switch.2"
             )
+
+            menuBarNotice
 
             HStack(spacing: 12) {
                 Button(t(.showApp), systemImage: "finder") {
@@ -584,6 +641,17 @@ private struct InstallerView: View {
             }
 
             notes(model.installNotes)
+        }
+    }
+
+    private var menuBarNotice: some View {
+        switch model.menuLaunchStatus {
+        case .starting:
+            notice(t(.menuStarting), t(.menuUsage), symbol: "menubar.rectangle")
+        case .launched:
+            notice(t(.menuLaunched), t(.menuUsage), symbol: "menubar.rectangle")
+        case .failed:
+            notice(t(.menuLaunchFailed), t(.menuRestart), symbol: "menubar.rectangle")
         }
     }
 

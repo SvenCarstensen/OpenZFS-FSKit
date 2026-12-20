@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: CDDL-1.0
+import AppKit
+import Darwin
+import Foundation
+
+enum Request {
+    static func validate(_ args: [String]) throws {
+        guard args.count >= 2 else { throw PoolFailure("OpenZFS") }
+        let name = args[1]
+        func uuid(_ value: String) -> Bool { UUID(uuidString: value)?.uuidString == value }
+        guard nameOK(name) else { throw PoolFailure("OpenZFS – pool") }
+        let extra = Array(args.dropFirst(2))
+        switch args[0] {
+        case "mount", "status", "scrub": if extra.isEmpty { return }
+        case "snapshot": if extra.count == 1, nameOK(extra[0]) { return }
+        case "destroy": if extra.count == 1, let guid = UInt64(extra[0]), guid > 0, String(guid) == extra[0] { return }
+        case "create": if extra.count == 4, extra.allSatisfy(uuid), Set(extra).count == 4 { return }
+        case "replace", "plan", "finalize": if extra.count == 2, extra.allSatisfy(uuid), extra[0] != extra[1] { return }
+        case "register-config": if extra.count == 1, extra[0].hasPrefix("/"), !extra[0].contains("\n") { return }
+        default: break
+        }
+        throw PoolFailure("OpenZFS – arguments")
+    }
+
+    static func command(_ args: [String]) throws -> [String] {
+        try validate(args)
+        let pool = args[1]
+        let extra = Array(args.dropFirst(2))
+        switch args[0] {
+        case "status", "scrub": return ["zpool",args[0],pool]
+        case "create": return ["zpool","create",pool] + extra + ["--confirm-create"]
+        case "destroy": return ["zpool","destroy",pool,"--confirm-destroy-pool"] + extra
+        case "replace", "plan", "finalize":
+            let option = args[0] == "plan" ? [] : [args[0] == "replace" ? "--confirm-replace" : "--finalize"]
+            return ["zpool","replace",pool] + extra + option
+        case "snapshot": return ["zfs","snapshot",pool + "@" + extra[0]]
+        case "register-config": return ["register-config"] + extra
+        default: throw PoolFailure("OpenZFS – action")
+        }
+    }
+
+    static func quote(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    // Only the interactive Terminal session can request sudo. No passwords,
+    // shell startup files or CLI tools from PATH are used by the menu.
+    @MainActor
+    static func launch(_ args: [String]) throws {
+        try validate(args)
+        try Catalog.prepare()
+        let tools = Tools.installed
+        try tools.verify()
+        guard let executable = Bundle.main.executableURL,
+              let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal"),
+              terminal.path == "/System/Applications/Utilities/Terminal.app" else {
+            throw PoolFailure("Terminal.app")
+        }
+        let path = Catalog.activityDir.appendingPathComponent("OpenZFS-\(UUID().uuidString).command")
+        let command = ([executable.path, "--action"] + args).map(quote).joined(separator:" ")
+        let script = """
+        #!/bin/zsh -f
+        umask 077
+        export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+        /bin/unlink "$0" || exit 1
+        exec \(command)
+
+        """
+        let fd = open(path.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY, 0o700)
+        guard fd >= 0 else { throw PoolFailure("OpenZFS – Terminal") }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try file.write(contentsOf: Data(script.utf8))
+            try file.close()
+        } catch {
+            try? FileManager.default.removeItem(at: path)
+            throw error
+        }
+        NSWorkspace.shared.open([path], withApplicationAt: terminal, configuration: .init()) { _, error in
+            if let error {
+                try? FileManager.default.removeItem(at: path)
+                Task { @MainActor in NSAlert(error: error).runModal() }
+            }
+        }
+    }
+
+    static func run(_ args: [String]) throws {
+        try validate(args)
+        guard isatty(STDIN_FILENO) == 1, getuid() > 0, getuid() == geteuid() else {
+            throw PoolFailure("Terminal")
+        }
+        let pool = args[1]
+        let op = args[0]
+        let tools = Tools.installed
+        try tools.verify()
+        try Catalog.prepare()
+        let lock = Catalog.activityDir.appendingPathComponent("\(pool).lock")
+        let fd = open(lock.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { throw PoolFailure("OpenZFS – lock") }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            throw PoolFailure(word("Vorgang läuft bereits.", "Operation already in progress.",
+                                   "Opération déjà en cours.", "Operación en curso."))
+        }
+        let session: Session?
+        if op == "create" || op == "register-config" {
+            session = nil
+        } else {
+            session = Session(tools: tools, record: try tools.record(pool))
+        }
+        try session?.note(op,"running")
+        do {
+            if op == "mount", let session {
+                try session.connect()
+            } else {
+                let cliArgs = try command(args)
+                if op == "status", let session {
+                    let result = String(decoding: try capture(tools.cli, cliArgs), as: UTF8.self)
+                    print(result)
+                    guard result.hasPrefix("\(pool) guid=\(session.record.guid) RAIDZ1\nroot  ONLINE "),
+                          !result.contains("DEGRADED"), !result.contains("UNAVAIL"),
+                          !result.contains("UNHEALTHY"),
+                          result.range(of: #"(read|write|checksum|errors)=[1-9]"#, options: .regularExpression) == nil else {
+                        throw PoolFailure(word("Pool prüfen", "Check pool", "Vérifier le pool", "Revisar el pool"))
+                    }
+                } else {
+                    let process = Process()
+                    process.executableURL = tools.cli
+                    process.arguments = cliArgs
+                    try process.run()
+                    process.waitUntilExit()
+                    guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+                        throw PoolFailure("OpenZFS – \(op) (\(process.terminationStatus))")
+                    }
+                }
+            }
+            try session?.note(op,"done")
+            print("✓ " + word("Vorgang abgeschlossen.", "Completed.", "Opération terminée.", "Operación completada."))
+        } catch {
+            try? session?.note(op,"failed")
+            throw error
+        }
+    }
+}

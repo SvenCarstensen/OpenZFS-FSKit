@@ -15,11 +15,23 @@ in the same enclosure share power and a USB connection.
 ## Graphical installer for Apple silicon
 
 The [installer](cmd/os/macos/ZFSFSKit/installer/README.md) includes the host,
-FSKit extension, pool service and an optional set of Terminal commands.
+FSKit extension, pool service, menu bar app and optional Terminal commands.
 It requires macOS 27 or later. It selects German, English, French or Spanish
 from the preferred system languages, with English as the fallback.
 The installer does not partition drives. The `zpool` and `zfs` shortcuts
 cover a subset of the upstream commands for pools created by this branch.
+
+The menu starts after installation and when you open the installed host.
+Use it to register an existing pool, connect it in Finder, eject it, inspect
+members and run offline maintenance. Leave the session's Terminal open
+until export completes. The red dot flags missing members, inconsistent
+registrations, pending replacements and failed operations. Menu-managed
+connections also report live pool health. A fully disconnected, unmounted
+enclosure alone does not trigger a warning.
+
+Pool creation requires four prepared partitions. Creation, replacement
+and pool destruction prompt for the pool name. The menu does not set up
+a login item or a privileged background daemon.
 
 ## Build and test
 
@@ -57,7 +69,7 @@ access still need testing on a signed development installation.
 
 Run the optional integration tests on a Mac where attaching disposable HDI
 images is appropriate. This target uses the ordinary account and creates
-four new GPT images, each with a single ZFS partition.
+four GPT member images and a replacement image.
 
 ```sh
 make check-fskit-disks
@@ -81,10 +93,14 @@ If one member of an exported pool is missing, substitute a single
 `-` for its UUID in `status` or `serve-ro`. The three survivors must
 be readable and distinct. The service validates their labels, locates
 the missing member by GUID and opens the pool read-only. Copy the data
-out before attempting repairs. All writes still require four healthy
-members. Replacement and resilvering are limited to the file workflow.
-A persistent storage error can suspend pool I/O. There is no automated
-disk recovery or restart policy.
+out before attempting repairs. Normal writable sessions require four
+healthy members. With the volume ejected and the pool exported, use
+the menu or `zpool replace POOL OLD_UUID NEW_UUID` to check a single
+replacement without writing. The new ZFS partition must be empty and
+at least as large as the missing member. A separately confirmed rebuild
+waits for resilvering and a scrub, then verifies a fresh read-only import.
+A persistent storage error can suspend I/O. Recovery after a crash during
+replacement may require manual intervention.
 
 ## Try a disposable pool
 

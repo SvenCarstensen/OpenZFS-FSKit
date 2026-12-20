@@ -79,6 +79,7 @@ void zfs_fskit_disable_test_writes(const char *_Nonnull pool);
 #define	ZFS_FSKIT_DISK_MARKER	"openzfs-fskit-block-v1"
 #define	ZFS_FSKIT_DISK_PROPERTY	"org.openzfs.fskit:backend"
 #define	ZFS_FSKIT_DISK_MISSING_PATH	"/"
+#define	ZFS_FSKIT_DISK_REBUILD_MISSING_PATH "/dev/rdisk4294967295s4294967295"
 
 typedef struct zfs_fskit_disk {
 	const char *_Nonnull path;
@@ -95,6 +96,9 @@ int zfs_fskit_disk_identity(const char *_Nonnull path, int fd,
  * uses the sentinel path and fd -1 at the corresponding leaf index.
  */
 int zfs_fskit_check_disk_pool(const char *_Nonnull pool, uint64_t guid,
+    uint64_t top_guid, const zfs_fskit_disk_t *_Nonnull disks,
+    uint64_t missing_guid);
+int zfs_fskit_check_disk_rebuild(const char *_Nonnull pool, uint64_t guid,
     uint64_t top_guid, const zfs_fskit_disk_t *_Nonnull disks,
     uint64_t missing_guid);
 /* Registers the four pinned writable members. Disable before export. */

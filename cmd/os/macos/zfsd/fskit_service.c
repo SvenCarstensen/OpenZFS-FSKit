@@ -307,6 +307,78 @@ disconnect_volume(int fd, const char *pool)
 	return (err || read_only ? err : zfs_fskit_sync(pool));
 }
 
+static const vdev_stat_t *
+get_vdev_stats(nvlist_t *node)
+{
+	uint64_t *values;
+	uint_t count;
+	if (nvlist_lookup_uint64_array(node, ZPOOL_CONFIG_VDEV_STATS, &values,
+	    &count) || count < sizeof (vdev_stat_t) / sizeof (*values))
+		return (NULL);
+	return ((const vdev_stat_t *)values);
+}
+
+static int
+check_vdev_health(nvlist_t *node, bool *healthy)
+{
+	const vdev_stat_t *vs = get_vdev_stats(node);
+	if (!vs)
+		return (EINVAL);
+	if (vs->vs_state != VDEV_STATE_HEALTHY || vs->vs_read_errors ||
+	    vs->vs_write_errors || vs->vs_checksum_errors)
+		*healthy = false;
+	nvlist_t **children;
+	uint_t count;
+	int err = nvlist_lookup_nvlist_array(node, ZPOOL_CONFIG_CHILDREN,
+	    &children, &count);
+	if (err)
+		return (err == ENOENT ? 0 : err);
+	for (uint_t i = 0; i < count; i++) {
+		err = check_vdev_health(children[i], healthy);
+		if (err)
+			return (err);
+	}
+	return (0);
+}
+
+static void
+report_disk_health(const char *pool, uint64_t guid)
+{
+	nvlist_t *config = NULL, *root;
+	bool healthy = true;
+	int err = fskit_pool_status(pool, &config);
+	if (!err)
+		err = nvlist_lookup_nvlist(config,
+		    ZPOOL_CONFIG_VDEV_TREE, &root);
+	if (!err)
+		err = check_vdev_health(root, &healthy);
+	nvlist_free(config);
+
+	char line[PIPE_BUF];
+	int size = snprintf(line, sizeof (line), "FSKIT_HEALTH %s %llu %s\n",
+	    pool, (unsigned long long)guid,
+	    err ? "UNKNOWN" : healthy ? "ONLINE" : "ALERT");
+	struct stat st;
+	if (size <= 0 || size >= (int)sizeof (line) ||
+	    fstat(STDERR_FILENO, &st))
+		return;
+	if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) {
+		/* Keep serving if the output reader is slow or disconnects. */
+		int flags = fcntl(STDERR_FILENO, F_GETFL);
+		int nosigpipe = fcntl(STDERR_FILENO, F_GETNOSIGPIPE);
+		if (flags < 0 || nosigpipe < 0 ||
+		    fcntl(STDERR_FILENO, F_SETNOSIGPIPE, 1))
+			return;
+		if (fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK) == 0) {
+			(void) write(STDERR_FILENO, line, size);
+			(void) fcntl(STDERR_FILENO, F_SETFL, flags);
+		}
+		(void) fcntl(STDERR_FILENO, F_SETNOSIGPIPE, nosigpipe);
+	} else {
+		(void) write(STDERR_FILENO, line, size);
+	}
+}
+
 static int
 serve(const char *pool, uint64_t guid)
 {
@@ -336,12 +408,22 @@ serve(const char *pool, uint64_t guid)
 	}
 	printf("Serving zfs://localhost/%s\n", pool);
 	fflush(stdout);
+	bool monitor = disk_fds && !read_only;
+	hrtime_t last_report = 0;
+	if (monitor) {
+		report_disk_health(pool, guid);
+		last_report = gethrtime();
+	}
 	/* Keep serving an existing mount until its last handle is released.
 	 * A stop request closes admission before exporting the pool. */
 	while (!stopping || fds[1].fd >= 0) {
 		if (stopping && fds[0].fd >= 0) {
 			close(server);
 			server = fds[0].fd = -1;
+		}
+		if (monitor && gethrtime() - last_report >= 10LL * NANOSEC) {
+			report_disk_health(pool, guid);
+			last_report = gethrtime();
 		}
 		if (poll(fds, 2, 250) < 0) {
 			if (errno == EINTR)
@@ -411,11 +493,9 @@ show_vdev(nvlist_t *node, int level)
 	uint64_t *values;
 	uint_t n;
 	nvlist_t **children;
-	if (nvlist_lookup_string(node, ZPOOL_CONFIG_TYPE, &type) ||
-	    nvlist_lookup_uint64_array(node, ZPOOL_CONFIG_VDEV_STATS, &values,
-	    &n) || n * sizeof (*values) < sizeof (vdev_stat_t))
+	const vdev_stat_t *vs = get_vdev_stats(node);
+	if (!vs || nvlist_lookup_string(node, ZPOOL_CONFIG_TYPE, &type))
 		return (EINVAL);
-	vdev_stat_t *vs = (vdev_stat_t *)values;
 	if (nvlist_lookup_string(node, ZPOOL_CONFIG_PATH, &path))
 		path = "";
 	const char *state = "UNHEALTHY";
@@ -561,34 +641,64 @@ static int
 disk_request(int argc, char **argv)
 {
 	bool image = !strcmp(argv[1], "--virtual-fds");
-	if (argc != 12 && argc != 13)
+	if (argc < 12)
 		return (EINVAL);
 	const char *op = argv[2];
-	bool serving = !strcmp(op, "serve") || !strcmp(op, "serve-ro");
-	bool create = !strcmp(op, "create-confirmed");
-	bool snapshot = !strcmp(op, "snapshot");
-	if (argc != 12 + snapshot ||
-	    (!serving && !create && !snapshot && strcmp(op, "status") &&
-	    strcmp(op, "scrub")) || pool_namecheck(argv[3], NULL, NULL))
+	bool serve_readonly = strcmp(op, "serve-ro") == 0;
+	bool serving = strcmp(op, "serve") == 0 || serve_readonly;
+	bool create = strcmp(op, "create-confirmed") == 0;
+	bool snapshot = strcmp(op, "snapshot") == 0;
+	bool rebuild = strcmp(op, "rebuild-confirmed") == 0;
+	bool plan = strcmp(op, "plan-rebuild") == 0;
+	bool destroy = strcmp(op, "destroy-confirmed") == 0;
+	int extras = rebuild || plan ? 4 : snapshot || destroy;
+	if (argc != 12 + extras ||
+	    (!serving && !create && !snapshot && !rebuild && !plan &&
+	    !destroy && strcmp(op, "status") && strcmp(op, "scrub")) ||
+	    pool_namecheck(argv[3], NULL, NULL))
 		return (EINVAL);
-	read_only = !strcmp(op, "status") || !strcmp(op, "serve-ro");
+	read_only = plan || strcmp(op, "status") == 0 || serve_readonly;
+	fskit_rebuild_t replacement;
+	const unsigned char *absent = NULL;
+	int err;
+	if (rebuild || plan) {
+		err = fskit_disk_parse_rebuild(argv[3], argv + 12, &replacement);
+		if (err)
+			return (err);
+		absent = replacement.old_uuid;
+	}
+	uint64_t destroy_guid;
+	if (destroy) {
+		err = fskit_disk_parse_pool_guid(argv[3], argv[12], &destroy_guid);
+		if (err)
+			return (err);
+	}
+	if ((rebuild || destroy) && (err = fskit_disk_protect_write()) != 0)
+		return (err);
 	fskit_disk_t set[FSKIT_DISKS], again[FSKIT_DISKS];
 	int fds[FSKIT_DISKS];
 	const char *paths[FSKIT_DISKS];
 	for (int i = 0; i < FSKIT_DISKS; i++) {
 		if (!strcmp(argv[i + 4], "-")) {
-			if (!read_only || strcmp(argv[i + 8], "-1"))
+			if (!read_only || absent || strcmp(argv[i + 8], "-1"))
 				return (EINVAL);
 			fds[i] = -1;
 			continue;
 		}
-		char *end;
-		long n = strtol(argv[i + 8], &end, 10);
-		if (n < 3 || n > INT_MAX || *end)
+		const char *descriptor = argv[i + 8];
+		if (!*descriptor ||
+		    strspn(descriptor, "0123456789") != strlen(descriptor))
+			return (EINVAL);
+		errno = 0;
+		long n = strtol(descriptor, NULL, 10);
+		if (errno || n <= STDERR_FILENO || n > INT_MAX)
 			return (EINVAL);
 		fds[i] = (int)n;
 	}
-	int err = fskit_disk_resolve(argv + 4, image, true, read_only, set);
+	err = fskit_disk_resolve(argv + 4, image, true, read_only, absent, set);
+	if (absent && err == EBUSY)
+		fprintf(stderr,
+		    "The old partition UUID is still present in the IORegistry\n");
 	if (err)
 		return (err);
 	for (int i = 0; i < FSKIT_DISKS; i++) {
@@ -605,8 +715,13 @@ disk_request(int argc, char **argv)
 			return (errno);
 	}
 	err = fskit_disk_claim(set);
-	if (!err)
-		err = fskit_disk_resolve(argv + 4, image, true, read_only, again);
+	if (!err) {
+		err = fskit_disk_resolve(argv + 4, image, true, read_only, absent,
+		    again);
+		if (absent && err == EBUSY)
+			fprintf(stderr, "The old partition UUID appeared "
+			    "in the IORegistry\n");
+	}
 	for (int i = 0; i < FSKIT_DISKS && !err; i++) {
 		if (set[i].parent != again[i].parent ||
 		    set[i].partition != again[i].partition)
@@ -617,16 +732,37 @@ disk_request(int argc, char **argv)
 	if (!err && stopping)
 		err = EINTR;
 	if (!err && !(err = fskit_pool_init())) {
-		disk_fds = fds;
-		err = run(create ? "create" : serving ? "serve" : op,
-		    argv[3], paths, argv + 12, 0);
+		if (destroy) {
+			err = fskit_pool_destroy_disks(argv[3], paths, fds,
+			    destroy_guid);
+		} else if (rebuild) {
+			err = fskit_pool_rebuild_disks(argv[3], paths, fds,
+			    replacement.target, replacement.expected_guid,
+			    replacement.minimum_bytes);
+		} else if (plan) {
+			err = fskit_pool_check_rebuild_disks(argv[3], paths, fds,
+			    replacement.target, replacement.expected_guid,
+			    replacement.minimum_bytes);
+		} else {
+			disk_fds = fds;
+			err = run(create ? "create" : serving ? "serve" : op,
+			    argv[3], paths, argv + 12, 0);
+			disk_fds = NULL;
+		}
 		fskit_pool_fini();
-		disk_fds = NULL;
 	}
 	for (int i = 0; i < FSKIT_DISKS; i++)
 		if (fds[i] >= 0)
 			close(fds[i]);
 	fskit_disk_release();
+	if (!err && plan)
+		printf("Rebuild plan verified for %s (slot %u)\n", argv[3],
+		    replacement.target + 1);
+	if (!err && rebuild)
+		printf("Rebuild complete for %s (slot %u)\n", argv[3],
+		    replacement.target + 1);
+	if (!err && destroy)
+		printf("Destroyed pool %s\n", argv[3]);
 	return (err);
 }
 

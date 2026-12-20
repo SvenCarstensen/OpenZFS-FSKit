@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: CDDL-1.0
+import AppKit
+import Darwin
+import Foundation
+import Security
+
+struct Tools: Sendable {
+    let host: URL
+    var cli: URL { host.appendingPathComponent("Contents/Helpers/FSKitCLI/zfs-fskit") }
+    var broker: URL { host.appendingPathComponent("Contents/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-disks") }
+    var activator: URL { host.appendingPathComponent("Contents/MacOS/ZFSFSKitActivator") }
+    static var installed: Tools {
+        let parent = Bundle.main.bundleURL.deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return Tools(host: parent)
+    }
+
+    func verify() throws {
+        let expected = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications/ZFSFSKit.app").resolvingSymlinksInPath()
+        guard host.path == expected.path, host.path == host.resolvingSymlinksInPath().path,
+              let id = Bundle.main.bundleIdentifier, id.hasSuffix(".menu"),
+              id.range(of: #"\A[A-Za-z0-9.-]+\z"#, options: .regularExpression) != nil else {
+            throw PoolFailure(word("Installiere OpenZFS zuerst.", "Install OpenZFS first.",
+                                   "Installez d’abord OpenZFS.", "Instala OpenZFS primero."))
+        }
+        let base = String(id.dropLast(5))
+        var own: SecCode?
+        var ownStatic: SecStaticCode?
+        var data: CFDictionary?
+        guard SecCodeCopySelf([], &own) == errSecSuccess, let own,
+              SecCodeCheckValidity(own, [], nil) == errSecSuccess,
+              SecCodeCopyStaticCode(own, [], &ownStatic) == errSecSuccess, let ownStatic,
+              SecCodeCopySigningInformation(ownStatic, SecCSFlags(rawValue: kSecCSSigningInformation), &data) == errSecSuccess,
+              let team = (data as? [String:Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.range(of: #"\A[A-Z0-9]{10}\z"#, options: .regularExpression) != nil else {
+            throw PoolFailure("OpenZFS Menu – signature")
+        }
+        for (url, suffix) in [(host,""), (cli,".cli"), (broker,".pool.disks")] {
+            let rule = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier \"\(base + suffix)\""
+            var req: SecRequirement?
+            var code: SecStaticCode?
+            let checks = SecCSFlags(rawValue: kSecCSCheckNestedCode | kSecCSStrictValidate | kSecCSCheckAllArchitectures)
+            guard url.resolvingSymlinksInPath().path == url.path,
+                  SecRequirementCreateWithString(rule as CFString, [], &req) == errSecSuccess,
+                  let req, SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+                  let code, SecStaticCodeCheckValidity(code, checks, req) == errSecSuccess else {
+                throw PoolFailure("\(url.lastPathComponent) – signature")
+            }
+        }
+    }
+
+    func record(_ pool: String) throws -> PoolRecord {
+        try JSONDecoder().decode(PoolRecord.self, from: capture(cli, ["inspect",pool])).checked(pool)
+    }
+}
+
+struct Pending: Decodable, Sendable {
+    let original: PoolRecord
+    let target: PoolRecord
+    let slot: Int
+}
+
+struct Catalog: Sendable {
+    let rows: [Row]
+    let pending: [String:Pending]
+    let options: [Partition]
+    static let base = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
+        .appendingPathComponent("Library/Application Support/OpenZFS-FSKit")
+    static let activityDir = base.appendingPathComponent(".menu")
+
+    static func prepare() throws {
+        for dir in [base,activityDir] {
+            if mkdir(dir.path, 0o700) != 0 && errno != EEXIST { throw PoolFailure("mkdir \(dir.lastPathComponent)") }
+            var st = stat()
+            guard dir.resolvingSymlinksInPath().path == dir.path, lstat(dir.path, &st) == 0,
+                  st.st_uid == getuid(), (st.st_mode & S_IFMT) == S_IFDIR, st.st_mode & 0o077 == 0 else {
+                throw PoolFailure(dir.lastPathComponent)
+            }
+        }
+    }
+
+    static func read<T: Decodable>(_ path: URL, as type: T.Type) throws -> T {
+        let fd = open(path.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+        guard fd >= 0 else { throw PoolFailure(path.lastPathComponent) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_uid == getuid(), st.st_nlink == 1, (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_mode & 0o077 == 0, st.st_size > 0, st.st_size <= 16384,
+              let data = try file.read(upToCount: 16385), data.count == st.st_size else {
+            throw PoolFailure(path.lastPathComponent)
+        }
+        return try JSONDecoder().decode(type, from: data)
+    }
+
+    static func statusFile(_ pool: String) -> URL { activityDir.appendingPathComponent(pool + ".json") }
+
+    static func scan(choose: Bool = false) throws -> Self {
+        let drives = try Inventory.scan(choose: choose), mounts = try Mounted.all()
+        let fm = FileManager.default
+        var pools = Set(mounts.map(\.pool))
+        if fm.fileExists(atPath: base.path) {
+            for name in try fm.contentsOfDirectory(atPath: base.path) where nameOK(name) {
+                let folder = base.appendingPathComponent(name)
+                var st = stat()
+                if lstat(folder.appendingPathComponent("pool.json").path, &st) == 0 { pools.insert(name) }
+                else if errno != ENOENT { throw PoolFailure("pool.json") }
+            }
+        }
+        var used = Set<String>(), pending = [String:Pending]()
+        let rows: [Row] = pools.sorted().map { pool in
+            let folder = base.appendingPathComponent(pool)
+            let path = folder.appendingPathComponent("pool.json")
+            let record = try? read(path, as: PoolRecord.self).checked(pool)
+            let matches = mounts.filter { $0.pool == pool }
+            let missing = record?.members.filter { drives.sizes[$0] == nil } ?? []
+            let state = try? read(statusFile(pool), as: Activity.self)
+            var mismatch = matches.count > 1
+            if let record {
+                used.formUnion(record.members)
+                for (id, size) in zip(record.members, record.sizes) {
+                    if drives.duplicates.contains(id) || drives.failing.contains(id) ||
+                        (drives.sizes[id] != nil && drives.sizes[id] != size) { mismatch = true }
+                }
+                let journal = folder.appendingPathComponent("replace-pending.json")
+                if fm.fileExists(atPath: journal.path) {
+                    if let p = try? read(journal, as: Pending.self), (0..<4).contains(p.slot),
+                       (try? p.original.checked(pool)) != nil, (try? p.target.checked(pool)) != nil,
+                       p.original.guid == record.guid, p.target.guid == record.guid {
+                        used.formUnion(p.target.members)
+                        pending[pool] = p
+                    } else { mismatch = true }
+                }
+            }
+            return Row(pool: pool, record: record, mount: matches.first, missing: missing,
+                       mismatch: mismatch, activity: state?.guid == record?.guid ? state : nil,
+                       unregistered: !matches.isEmpty && !fm.fileExists(atPath: path.path))
+        }
+        return Catalog(rows: rows, pending: pending, options: drives.available(excluding: used))
+    }
+}
+
+struct Session {
+    let tools: Tools
+    let record: PoolRecord
+    var pool: String { record.pool }
+
+    func note(_ operation: String, _ state: String) throws {
+        let activity = Activity(guid: record.guid, operation: operation, pid: getpid(),
+                                timestamp: Date(), state: state)
+        try JSONEncoder().encode(activity).write(to: Catalog.statusFile(pool), options: .atomic)
+    }
+
+    private func checkAbsent() throws {
+        guard try Mounted.all().isEmpty else {
+            throw PoolFailure(word("Wirf zuerst das aktive ZFS-Volume aus.", "Eject the active ZFS volume first.",
+                                   "Éjectez d’abord le volume ZFS actif.", "Expulsa primero el volumen ZFS activo."))
+        }
+    }
+
+    func connect() throws {
+        try checkAbsent()
+        let sudo = URL(fileURLWithPath: "/usr/bin/sudo")
+        let authorization = Process()
+        authorization.executableURL = sudo
+        authorization.arguments = ["-v"]
+        try authorization.run()
+        authorization.waitUntilExit()
+        guard authorization.terminationStatus == 0 else { throw PoolFailure("sudo") }
+        let status = String(decoding: try capture(tools.cli, ["zpool","status",pool]), as: UTF8.self)
+        guard status.hasPrefix("\(pool) guid=\(record.guid) RAIDZ1\nroot  ONLINE read=0 write=0 checksum=0\n"),
+              status.split(separator:"\n").filter({ $0.contains("disk /dev/rdisk") && $0.hasSuffix(" ONLINE read=0 write=0 checksum=0") }).count == 4,
+              try tools.record(pool) == record else { throw PoolFailure(status) }
+        try checkAbsent()
+        let logURL = Catalog.activityDir.appendingPathComponent(UUID().uuidString + ".log")
+        let fd = open(logURL.path, O_RDWR | O_EXCL | O_CREAT | O_NOFOLLOW_ANY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw PoolFailure("OpenZFS log") }
+        let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? output.close(); try? FileManager.default.removeItem(at: logURL) }
+        func recent() -> String {
+            var st = stat()
+            guard fstat(fd,&st) == 0 else { return "" }
+            var buffer = [UInt8](repeating: 0, count: 8192)
+            let n = pread(fd, &buffer, buffer.count, max(0,st.st_size-8192))
+            return String(decoding: buffer.prefix(max(0,n)), as: UTF8.self)
+        }
+        let service = Process()
+        service.executableURL = sudo
+        service.arguments = ["-n","--",tools.broker.path,"serve",pool] + record.members
+        service.standardInput = FileHandle.nullDevice
+        service.standardOutput = output
+        service.standardError = output
+        try service.run()
+        signal(SIGHUP, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        var problem: Error?
+        do {
+            let deadline = ProcessInfo.processInfo.systemUptime + 120
+            while !recent().split(separator:"\n").contains("Serving zfs://localhost/\(pool)") {
+                guard service.isRunning, ProcessInfo.processInfo.systemUptime < deadline else {
+                    throw PoolFailure("OpenZFS: " + recent())
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            var context = recent()
+            if !context.contains("FSKIT_HEALTH \(pool) \(record.guid) ONLINE") {
+                for _ in 0..<50 {
+                    Thread.sleep(forTimeInterval: 0.2)
+                    context = recent()
+                    if Activity.parseHealth(context, record: record) == "ONLINE" { break }
+                }
+            }
+            guard Activity.parseHealth(context, record: record) == "ONLINE" else { throw PoolFailure(context) }
+            try checkAbsent()
+            let data = try capture(tools.activator, ["mount","zfs://localhost/\(pool)"])
+            let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+            guard let volume = try Mounted.all().first(where: { $0.pool == pool && $0.path == path }) else {
+                throw PoolFailure("FSKit mount verification")
+            }
+            print(word("Terminal geöffnet lassen. Vor dem Trennen auswerfen und den Export abwarten.",
+                       "Keep Terminal open. Eject and wait for export before disconnecting.",
+                       "Gardez le Terminal ouvert. Éjectez le volume et attendez la fin de l’export.",
+                       "Mantén Terminal abierto. Expulsa y espera a que termine la exportación."), path)
+            _ = try? capture(URL(fileURLWithPath:"/usr/bin/open"), [volume.path])
+            var lastSize: off_t = 0, lastUpdate = Date.distantPast
+            var lastReport = Date.distantPast
+            while service.isRunning {
+                guard let mounts = try? Mounted.all() else { Thread.sleep(forTimeInterval: 1); continue }
+                if !mounts.contains(where: { $0.id == volume.id || $0.pool == pool }) { break }
+                var statbuf = stat()
+                if fstat(fd, &statbuf) == 0, statbuf.st_size > lastSize {
+                    lastSize = statbuf.st_size
+                    lastUpdate = Date()
+                }
+                if Date().timeIntervalSince(lastReport) > 5 {
+                    let health = Date().timeIntervalSince(lastUpdate) < 40 ?
+                        Activity.parseHealth(recent(), record: record) ?? "UNKNOWN" : "UNKNOWN"
+                    try? note("mount",health)
+                    lastReport = Date()
+                }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+        } catch { problem = error }
+        // Never stop the service with a possibly live mount on an error path.
+        if problem != nil {
+            print(problem!.localizedDescription)
+            while service.isRunning {
+                if let mounts = try? Mounted.all(), !mounts.contains(where: { $0.pool == pool }) { break }
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+        guard service.isRunning else { throw PoolFailure("OpenZFS: " + recent()) }
+        service.terminate()
+        service.waitUntilExit()
+        guard service.terminationReason == .exit, service.terminationStatus == 0 else {
+            throw PoolFailure("Export: " + recent())
+        }
+        if let problem { throw problem }
+        print("✓ \(pool) " + word("wurde exportiert.", "exported.", "exporté.", "exportado."))
+    }
+}

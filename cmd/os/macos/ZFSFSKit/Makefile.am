@@ -186,10 +186,13 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	%D%/installer/InstallEngine.swift %D%/installer/EngineStrings.swift \
 	%D%/installer/UIStrings.swift %D%/installer/PoolIllustration.swift \
 	%D%/installer/artwork/Icons.swift %D%/installer/cli/TerraCLI.swift \
+	%D%/installer/menu/Menu.swift %D%/installer/menu/Actions.swift \
+	%D%/installer/menu/PoolState.swift %D%/installer/menu/Sessions.swift \
 	%D%/installer/Hinweise.txt %D%/installer/Readme.txt \
 	%D%/installer/Lisez-moi.txt %D%/installer/Leeme.txt \
 	tests/fskit/test_installer_cli.sh tests/fskit/test_installer_engine.sh \
 	tests/fskit/test_installer_engine.swift tests/fskit/test_installer.sh \
+	tests/fskit/test_menu.swift tests/fskit/test_menu.sh \
 	%D%/Info.plist %D%/ZFSFSKit.entitlements %D%/zfs-fskit-pool.entitlements
 
 .PHONY: fskit-lab check-fskit check-fskit-disks check-fskit-installer

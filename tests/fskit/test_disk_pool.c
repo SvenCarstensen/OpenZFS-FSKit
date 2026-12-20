@@ -193,6 +193,98 @@ check_degraded(const char *const paths[FSKIT_TEST_DISKS],
 	}
 }
 
+static void
+check_maintenance(const char *const paths[FSKIT_TEST_DISKS],
+    const int fds[FSKIT_TEST_DISKS], int dirfd, uint64_t guid)
+{
+	const unsigned int target = 0;
+	const size_t missing = 1;
+	const char *candidate = fskit_test_disk_path(FSKIT_TEST_DISKS);
+	const char *reordered[] = { candidate, paths[2], paths[0], paths[3] };
+	const char *rebuilt[] = { paths[0], candidate, paths[2], paths[3] };
+	const char *gap[] = { NULL, paths[2], paths[0], paths[3] };
+	const char *image = "vdev-4.img";
+	/* A larger partition with a partial ZFS label alignment unit at its end. */
+	const off_t replacement_size = image_size + (1024 * 1024) + FSKIT_TEST_SECTOR_BYTES;
+	int replacement = openat(dirfd, image, O_CREAT | O_EXCL | O_RDWR |
+	    O_NOFOLLOW | O_CLOEXEC, 0600);
+	REQUIRE(replacement >= 0);
+	REQUIRE(ftruncate(replacement, replacement_size) == 0);
+	CHECK(fskit_test_disk_register(FSKIT_TEST_DISKS, replacement), 0);
+	int plan_fd = openat(dirfd, image, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	REQUIRE(plan_fd >= 0);
+	int plan[] = { plan_fd, fds[2], fds[0], fds[3] };
+	uint64_t reads = fskit_test_disk_read_requests(missing);
+	uint64_t writes = fskit_test_disk_write_requests();
+	uint64_t wrong_guid = guid == 1 ? 2 : 1;
+
+	CHECK(fskit_pool_check_rebuild_disks(pool, reordered, plan, target,
+	    guid, image_size), 0);
+	CHECK(fskit_pool_check_rebuild_disks(pool, reordered, plan, FSKIT_TEST_DISKS,
+	    guid, image_size), EINVAL);
+	CHECK(fskit_pool_check_rebuild_disks(pool, reordered, plan, target,
+	    wrong_guid, image_size), EPERM);
+	CHECK(fskit_pool_rebuild_disks(pool, reordered, plan, target,
+	    guid, image_size), EACCES);
+	REQUIRE(fskit_test_disk_write_requests() == writes);
+	REQUIRE(close(plan_fd) == 0);
+
+	int pinned[] = { replacement, -1, -1, -1 };
+	const size_t order[] = { FSKIT_TEST_DISKS, 2, 0, 3 };
+	for (size_t i = 1; i < FSKIT_TEST_DISKS; i++) {
+		pinned[i] = openat(dirfd, images[order[i]], O_RDWR |
+		    O_NOFOLLOW | O_CLOEXEC);
+		REQUIRE(pinned[i] >= 0);
+	}
+	int mismatched[] = { pinned[1], pinned[1], pinned[2], pinned[3] };
+	CHECK(fskit_pool_rebuild_disks(pool, reordered, pinned, target,
+	    wrong_guid, image_size), EPERM);
+	CHECK(fskit_pool_rebuild_disks(pool, reordered, mismatched, target,
+	    guid, image_size), EPERM);
+	CHECK(fskit_pool_rebuild_disks(pool, reordered, pinned, target,
+	    guid, replacement_size + FSKIT_TEST_SECTOR_BYTES), EOVERFLOW);
+	CHECK(fskit_pool_destroy_disks(pool, gap, pinned, guid), EINVAL);
+	CHECK(fskit_pool_destroy_disks(pool, reordered, mismatched, guid), EPERM);
+	CHECK(fskit_pool_destroy_disks(pool, reordered, pinned, guid), ENOENT);
+	REQUIRE(fskit_test_disk_write_requests() == writes);
+
+	unsigned char sector[FSKIT_TEST_SECTOR_BYTES] = { 1 };
+	const off_t offset = replacement_size - sizeof (sector);
+	REQUIRE(pwrite(replacement, sector, sizeof (sector), offset) == sizeof (sector));
+	writes = fskit_test_disk_write_requests();
+	CHECK(fskit_pool_rebuild_disks(pool, reordered, pinned, target,
+	    guid, image_size), EEXIST);
+	REQUIRE(fskit_test_disk_write_requests() == writes);
+	sector[0] = 0;
+	REQUIRE(pwrite(replacement, sector, sizeof (sector), offset) == sizeof (sector));
+
+	/* Change the candidate after the read-only export and before native attach. */
+	fskit_test_disk_dirty_at_flush(FSKIT_TEST_DISKS);
+	CHECK(fskit_pool_rebuild_disks(pool, reordered, pinned, target,
+	    guid, image_size), EEXIST);
+	uint64_t open_guid;
+	CHECK(fskit_pool_guid(pool, &open_guid), ENOENT);
+	REQUIRE(pwrite(replacement, sector, sizeof (sector), 0) == sizeof (sector));
+	writes = fskit_test_disk_write_requests();
+	CHECK(fskit_pool_rebuild_disks(pool, reordered, pinned, target,
+	    guid, image_size), 0);
+	REQUIRE(fskit_test_disk_write_requests() > writes);
+	REQUIRE(fskit_test_disk_read_requests(missing) == reads);
+	CHECK(fskit_pool_open_disks(pool, reordered, pinned, 0, 0), 0);
+	check_status(rebuilt, FSKIT_TEST_DISKS);
+	verify_payload();
+	CHECK(fskit_pool_export(pool), 0);
+
+	writes = fskit_test_disk_write_requests();
+	CHECK(fskit_pool_destroy_disks(pool, reordered, pinned, wrong_guid), EPERM);
+	REQUIRE(fskit_test_disk_write_requests() == writes);
+	CHECK(fskit_pool_destroy_disks(pool, reordered, pinned, guid), 0);
+	REQUIRE(fskit_test_disk_write_requests() > writes);
+	CHECK(fskit_pool_open_disks(pool, reordered, pinned, 0, 0), EINVAL);
+	for (size_t i = 0; i < FSKIT_TEST_DISKS; i++)
+		REQUIRE(close(pinned[i]) == 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -223,6 +315,8 @@ main(int argc, char **argv)
 	CHECK(fskit_pool_init(), 0);
 	check_admission(paths, fds, dirfd);
 	CHECK(fskit_pool_open_disks(pool, paths, fds, 1, 0), 0);
+	uint64_t guid;
+	CHECK(fskit_pool_guid(pool, &guid), 0);
 	check_status(paths, FSKIT_TEST_DISKS);
 	write_payload();
 	CHECK(fskit_pool_snapshot(pool, "ready"), 0);
@@ -257,6 +351,7 @@ main(int argc, char **argv)
 	CHECK(fskit_pool_export(pool), 0);
 	REQUIRE(fskit_test_disk_write_requests() == writes);
 	check_degraded(paths, fds);
+	check_maintenance(paths, fds, dirfd, guid);
 	fskit_pool_fini();
 
 	for (size_t i = 0; i < FSKIT_TEST_DISKS; i++)

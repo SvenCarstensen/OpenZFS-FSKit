@@ -36,6 +36,24 @@ int fskit_pool_import_readonly(const char *pool,
 int fskit_pool_open_disks(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS],
     const int fds[FSKIT_POOL_VDEVS], int create, int read_only);
+/*
+ * Check or rebuild an exported disk pool. The zero-based target indexes
+ * the replacement in the supplied paths and fds. ZFS identifies the
+ * failed leaf by GUID. All fds must be O_RDONLY for planning or O_RDWR
+ * for rebuilding. The caller retains its claims until return.
+ */
+int fskit_pool_check_rebuild_disks(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], unsigned int target,
+    uint64_t expected_guid, uint64_t minimum_bytes);
+int fskit_pool_rebuild_disks(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], unsigned int target,
+    uint64_t expected_guid, uint64_t minimum_bytes);
+/* Destroy a verified, complete disk pool on four claimed O_RDWR descriptors. */
+int fskit_pool_destroy_disks(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid);
 /* Allocate new files with O_EXCL and keep their descriptors pinned through
  * initialization. Sizes are bytes, not sectors or MiB. */
 int fskit_pool_create_sized(const char *pool,

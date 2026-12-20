@@ -131,6 +131,34 @@ def copy_guides(disk, channel):
         (disk / filename).write_text(guide, encoding="utf-8")
 
 
+def build_menu(contents, work, args):
+    host_info = pkg.read_plist(contents / "Info.plist")
+    app = contents / "Helpers/OpenZFSMenu.app"
+    binaries = app / "Contents/MacOS"
+    binaries.mkdir(parents=True)
+    resources = app / "Contents/Resources"
+    resources.mkdir()
+    shutil.copyfile(work / "OpenZFS.icns", resources / "OpenZFS.icns")
+    pkg.write_plist(app / "Contents/Info.plist", {
+        "CFBundleIdentifier": args.bundle_id + ".menu",
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleLocalizations": list(LANGUAGES),
+        "CFBundleDisplayName": "OpenZFS Menu",
+        "CFBundleName": "OpenZFS Menu",
+        "CFBundleIconFile": "OpenZFS.icns",
+        "CFBundleExecutable": "OpenZFSMenu",
+        "CFBundlePackageType": "APPL",
+        "CFBundleVersion": host_info["CFBundleVersion"],
+        "CFBundleShortVersionString": host_info["CFBundleShortVersionString"],
+        "LSMinimumSystemVersion": "27.0",
+        "LSUIElement": True,
+        "NSHighResolutionCapable": True,
+    })
+    swift(binaries / "OpenZFSMenu", SOURCES / "EngineStrings.swift",
+          *sorted((SOURCES / "menu").glob("*.swift")))
+    sign(app, args)
+
+
 def stage(work, args, ids, profiles):
     disk = work / "image"
     disk.mkdir()
@@ -158,6 +186,7 @@ def stage(work, args, ids, profiles):
     sign(cli / "zfs-fskit", args, ".cli")
     sign(cli / tool.name, args, ".files")
     artwork(work)
+    build_menu(contents, work, args)
     installed_resources = contents / "Resources"
     installed_resources.mkdir(exist_ok=True)
     licenses(installed_resources / "Licenses", libraries)

@@ -8,14 +8,83 @@
 #include <sys/file.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
-#include <uuid/uuid.h>
 #include "fskit_disks.h"
 
 #define GPT_ZFS "6A898CC3-1DD2-11B2-99A6-080020736631"
 #define GPT_EFI "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+
+static int
+parse_uuid(const char *value, uuid_t uuid)
+{
+	return (strlen(value) != sizeof (uuid_string_t) - 1 ||
+	    uuid_parse(value, uuid) || uuid_is_null(uuid) ? EINVAL : 0);
+}
+
+static int
+parse_nonzero_uint64(const char *value, uint64_t limit, uint64_t *number)
+{
+	if (!*value || strspn(value, "0123456789") != strlen(value))
+		return (EINVAL);
+	errno = 0;
+	uintmax_t parsed = strtoumax(value, NULL, 10);
+	if (errno || !parsed || parsed > limit)
+		return (EINVAL);
+	*number = (uint64_t)parsed;
+	return (0);
+}
+
+int
+fskit_disk_parse_pool_guid(const char *pool, const char *value, uint64_t *guid)
+{
+	/* Match the ASCII pool-name grammar of the disk operator. */
+	size_t length = strlen(pool);
+	if (length > 63 ||
+	    !(('a' <= pool[0] && pool[0] <= 'z') ||
+	    ('A' <= pool[0] && pool[0] <= 'Z')) ||
+	    strspn(pool, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	    "0123456789_.-") != length || strcmp(pool, "mirror") == 0 ||
+	    strcmp(pool, "raidz") == 0 || strcmp(pool, "draid") == 0 ||
+	    strcmp(pool, "spare") == 0 || strcmp(pool, "log") == 0)
+		return (EINVAL);
+	return (parse_nonzero_uint64(value, UINT64_MAX, guid));
+}
+
+int
+fskit_disk_parse_rebuild(const char *pool, char *const *extra,
+    fskit_rebuild_t *rebuild)
+{
+	if (strlen(extra[0]) != 1 || extra[0][0] < '1' ||
+	    extra[0][0] > '0' + FSKIT_DISKS ||
+	    parse_uuid(extra[1], rebuild->old_uuid) ||
+	    fskit_disk_parse_pool_guid(pool, extra[2],
+	    &rebuild->expected_guid) ||
+	    parse_nonzero_uint64(extra[3], INT64_MAX, &rebuild->minimum_bytes))
+		return (EINVAL);
+	rebuild->target = extra[0][0] - '1';
+	return (0);
+}
+
+int
+fskit_disk_protect_write(void)
+{
+	/*
+	 * Ignored dispositions survive exec. SIGPIPE also protects progress
+	 * reporting if the invoking process or its output reader goes away.
+	 */
+	struct sigaction action = { .sa_handler = SIG_IGN };
+	sigemptyset(&action.sa_mask);
+	if (sigaction(SIGINT, &action, NULL) ||
+	    sigaction(SIGHUP, &action, NULL) ||
+	    sigaction(SIGTERM, &action, NULL) ||
+	    sigaction(SIGPIPE, &action, NULL))
+		return (errno);
+	return (0);
+}
 
 static bool
 string_is(CFTypeRef value, CFStringRef expected)
@@ -156,7 +225,7 @@ done:
 
 int
 fskit_disk_resolve(char *const *refs, bool image, bool opened,
-    bool read_only, fskit_disk_t *set)
+    bool read_only, const uuid_t absent, fskit_disk_t *set)
 {
 	io_iterator_t iterator;
 	uuid_t ids[FSKIT_DISKS];
@@ -165,20 +234,28 @@ fskit_disk_resolve(char *const *refs, bool image, bool opened,
 	for (int i = 0; i < FSKIT_DISKS; i++) {
 		set[i].fd = -1;
 		if (!strcmp(refs[i], "-")) {
-			if (!read_only || omitted)
+			if (!read_only || omitted || absent)
 				return (EINVAL);
 			omitted = true;
 			set[i].omitted = true;
 			continue;
 		}
-		if (uuid_parse(refs[i], ids[i]) || uuid_is_null(ids[i]))
+		if (parse_uuid(refs[i], ids[i]) ||
+		    (absent && !uuid_compare(absent, ids[i])))
 			return (EINVAL);
 		for (int j = 0; j < i; j++)
 			if (!set[j].omitted && !uuid_compare(ids[i], ids[j]))
 				return (EINVAL);
 	}
-	if (IOServiceGetMatchingServices(kIOMainPortDefault,
-	    IOServiceMatching("IOMedia"), &iterator) != KERN_SUCCESS)
+	/*
+	 * Check the old UUID on every IOService, including disks without
+	 * a registered service. Only IOMedia can satisfy a selected slot.
+	 */
+	kern_return_t kr = absent ? IORegistryCreateIterator(kIOMainPortDefault,
+	    kIOServicePlane, kIORegistryIterateRecursively, &iterator) :
+	    IOServiceGetMatchingServices(kIOMainPortDefault,
+	    IOServiceMatching("IOMedia"), &iterator);
+	if (kr != KERN_SUCCESS || !iterator)
 		return (EIO);
 	int err = 0;
 	io_registry_entry_t media;
@@ -188,13 +265,17 @@ fskit_disk_resolve(char *const *refs, bool image, bool opened,
 		uuid_string_t text;
 		uuid_t found;
 		if (value && CFGetTypeID(value) == CFStringGetTypeID() &&
-		    CFStringGetCString(value, text, sizeof (text), kCFStringEncodingASCII) &&
+		    CFStringGetCString(value, text, sizeof (text),
+		    kCFStringEncodingASCII) &&
 		    !uuid_parse(text, found)) {
-			for (int i = 0; i < FSKIT_DISKS; i++) {
+			if (absent && !uuid_compare(absent, found))
+				err = EBUSY;
+			for (int i = 0; i < FSKIT_DISKS && !err; i++) {
 				if (set[i].omitted || uuid_compare(ids[i], found))
 					continue;
-				err = set[i].partition ? EEXIST :
-				    inspect(media, image, opened, &set[i]);
+				if (IOObjectConformsTo(media, "IOMedia"))
+					err = set[i].partition ? EEXIST :
+					    inspect(media, image, opened, &set[i]);
 				break;
 			}
 		}

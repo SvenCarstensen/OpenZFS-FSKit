@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: CDDL-1.0
-"""Exercise the disk operator with four disposable macOS disk images."""
+"""Exercise the disk operator with disposable macOS disk images."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ DEVICE = re.compile(r"\b(?:r?disk)[0-9]+(?:s[0-9]+)*\b")
 UUID = re.compile(r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", re.I)
 READY_TIMEOUT = 90
 COMMAND_TIMEOUT = 120
+REBUILD_TIMEOUT = 600
 
 
 def diagnostics(output):
@@ -68,7 +69,7 @@ class VirtualDiskTests(unittest.TestCase):
         self.assertFalse(temporary_root.is_symlink())
         temporary_root.mkdir(mode=0o700, exist_ok=True)
         self.work = Path(tempfile.mkdtemp(prefix="virtual-disks-", dir=temporary_root))
-        self.images = []
+        self.fixtures = []
         self.addCleanup(self.clean_images)
         temporary = tempfile.TemporaryDirectory(prefix="fskit-disks-", dir="/private/tmp")
         self.addCleanup(temporary.cleanup)
@@ -78,11 +79,15 @@ class VirtualDiskTests(unittest.TestCase):
         self.suffix = uuid4().hex
         self.env = os.environ.copy()
         self.env["ZFS_FSKIT_SOCKET"] = str(self.endpoint)
-        for slot in range(1, 5):
-            path = self.work / f"{slot}.img"
-            partition_uuid = fixture(path)
-            info = path.lstat()
-            self.images.append(Image(path, partition_uuid, (info.st_dev, info.st_ino)))
+        self.images = [self.new_fixture(f"{slot}.img") for slot in range(1, 5)]
+
+    def new_fixture(self, name):
+        path = self.work / name
+        partition_uuid = fixture(path)
+        info = path.lstat()
+        image = Image(path, partition_uuid, (info.st_dev, info.st_ino))
+        self.fixtures.append(image)
+        return image
 
     def hdi(self, *args):
         return self.system(HDIUTIL, *args)
@@ -160,14 +165,14 @@ class VirtualDiskTests(unittest.TestCase):
 
     def clean_images(self):
         errors = []
-        for image in reversed(self.images):
+        for image in reversed(self.fixtures):
             try:
                 self.detach(image, optional=True)
             except Exception as error:
                 errors.append(diagnostics(str(error)))
         self.assertFalse(errors, f"Image cleanup failed. Preserved fixtures in {self.work}\n" +
                          "\n".join(errors))
-        for image in self.images:
+        for image in self.fixtures:
             self.image_identity(image)
             image.path.unlink()
         self.work.rmdir()
@@ -192,12 +197,12 @@ class VirtualDiskTests(unittest.TestCase):
                 process.wait(timeout=10)
                 raise TimeoutError("Test process did not stop after SIGINT") from None
 
-    def run_tool(self, args, expected):
+    def run_tool(self, args, expected, *, timeout=COMMAND_TIMEOUT):
         with tempfile.TemporaryFile() as output:
             process = subprocess.Popen(args, env=self.env, stdout=output, stderr=output,
                                        stdin=subprocess.DEVNULL, start_new_session=True)
             try:
-                result = process.wait(timeout=COMMAND_TIMEOUT)
+                result = process.wait(timeout=timeout)
             finally:
                 self.stop(process)
             output.seek(0)
@@ -208,6 +213,14 @@ class VirtualDiskTests(unittest.TestCase):
     def operator(self, operation, *args, expected=0, missing_slot=None):
         return self.run_tool(self.operator_args(operation, *args, missing_slot=missing_slot),
                              expected)
+
+    def broker(self, operation, *args, flags=(), refs=None, expected=0,
+               timeout=COMMAND_TIMEOUT):
+        if refs is None:
+            refs = [image.partition_uuid for image in self.images]
+        command = [ROOT / "zfs-fskit-disks", "--virtual", *flags,
+                   operation, self.pool, *refs, *map(str, args)]
+        return self.run_tool(command, expected, timeout=timeout)
 
     @contextmanager
     def serving(self, operation, *, missing_slot=None):
@@ -230,7 +243,7 @@ class VirtualDiskTests(unittest.TestCase):
                                     f"Timed out waiting for {operation}\n{diagnostics(output())}")
                     time.sleep(0.1)
                 self.assertTrue(stat.S_ISSOCK(self.endpoint.lstat().st_mode))
-                yield
+                yield output
             finally:
                 self.stop(process)
             self.assertEqual(process.returncode, 0, diagnostics(output()))
@@ -246,7 +259,8 @@ class VirtualDiskTests(unittest.TestCase):
     def assert_status(self, *, scrubbed=False, missing_slot=None):
         status = self.operator("status", missing_slot=missing_slot)
         lines = [line.strip() for line in status.splitlines()]
-        self.assertRegex(status, rf"(?m)^{self.pool} guid=[1-9][0-9]* RAIDZ1$")
+        header = re.search(rf"(?m)^{self.pool} guid=([1-9][0-9]*) RAIDZ1$", status)
+        self.assertIsNotNone(header, diagnostics(status))
         leaves = [line for line in lines if line.startswith("disk ")]
         healthy = [f"disk /dev/r{Path(image.devices[1]).name} ONLINE read=0 write=0 checksum=0"
                    for slot, image in enumerate(self.images) if slot != missing_slot]
@@ -258,6 +272,7 @@ class VirtualDiskTests(unittest.TestCase):
         self.assertTrue(sorted(leaves) == sorted(healthy), diagnostics(status))
         if scrubbed:
             self.assertIn("scan scrub finished errors=0 processed=0", lines, diagnostics(status))
+        return int(header[1])
 
     def assert_readonly_rpc(self, *, missing_slot=None):
         with self.serving("serve-ro", missing_slot=missing_slot):
@@ -278,16 +293,21 @@ class VirtualDiskTests(unittest.TestCase):
         self.assertIn("requires explicit --confirm-destroy", self.operator("create", expected=1))
         self.assertEqual(self.hashes(), blank, "Unconfirmed create changed a fixture")
         self.operator("create", "--confirm-destroy")
-        self.assert_status()
+        guid = self.assert_status()
         created = self.hashes()
         self.assertNotEqual(created, blank, "Pool creation did not change disk images")
         refusal = self.operator("create", "--confirm-destroy", expected=1)
         self.assertRegex(refusal, rf"(?m)^disk pool: .* \({errno.EEXIST}\)$")
         self.assertEqual(self.hashes(), created, "Refused overwrite changed a fixture")
 
-        with self.serving("serve"):
+        with self.serving("serve") as output:
             self.remote("write")
             self.remote("verify")
+            health = f"FSKIT_HEALTH {self.pool} {guid} ONLINE"
+            deadline = time.monotonic() + 20
+            while output().splitlines().count(health) < 2:
+                self.assertLess(time.monotonic(), deadline, diagnostics(output()))
+                time.sleep(0.1)
         self.operator("snapshot", "virtual-test")
         self.operator("scrub")
         self.assert_status(scrubbed=True)
@@ -322,12 +342,112 @@ class VirtualDiskTests(unittest.TestCase):
             self.detach(image)
         self.assertEqual(self.hashes(), before, "Degraded read-only imports changed a fixture")
 
+        self.rebuild_virtual_member(missing_slot, guid)
         for image in self.images:
             self.attach(image)
+        self.assertEqual(self.assert_status(scrubbed=True), guid)
+        self.assert_readonly_rpc()
         with self.serving("serve"):
             self.remote("remove")
             missing = self.remote("verify", expected=1)
             self.assertIn(f"returned {errno.ENOENT} (", missing)
+        self.destroy_virtual_pool(guid)
+
+    def rebuild_virtual_member(self, missing_slot, guid):
+        old = self.images[missing_slot]
+        original_refs = [image.partition_uuid for image in self.images]
+        replacement = self.new_fixture("replacement.img")
+        before = [digest(image.path) for image in self.fixtures]
+        self.images[missing_slot] = replacement
+        for image in self.fixtures:
+            self.attach(image)
+        details = plistlib.loads(self.system(DISKUTIL, "info", "-plist", old.devices[1]))
+        size = details.get("TotalSize")
+        self.assertTrue(type(size) is int and size > 0, "Invalid source partition size")
+        slot = missing_slot + 1
+        old_uuid = old.partition_uuid
+        valid = (slot, old_uuid, guid, size)
+        wrong_guid = guid - 1 if guid > 1 else guid + 1
+        flags = ("--confirm-replace",)
+        refs_with_omission = [image.partition_uuid for image in self.images]
+        refs_with_omission[missing_slot] = "-"
+
+        with self.subTest(rebuild="old member still attached"):
+            refusal = self.broker("rebuild", *valid, flags=flags, expected=1)
+            self.assertIn("the old partition UUID is still present in the IORegistry",
+                          diagnostics(refusal))
+        with self.subTest(rebuild="occupied target"):
+            self.broker("plan-rebuild", slot, str(uuid4()), guid, size,
+                        refs=original_refs, expected=1)
+            self.broker("rebuild", slot, str(uuid4()), guid, size,
+                        refs=original_refs, flags=flags, expected=1)
+        self.detach(old)
+
+        with self.subTest(rebuild="missing confirmation"):
+            self.broker("rebuild", *valid, expected=2)
+            self.broker("rebuild", *valid, flags=("--confirm-destroy",), expected=2)
+            self.broker("plan-rebuild", *valid, flags=flags, expected=2)
+        with self.subTest(rebuild="invalid arguments"):
+            self.broker("rebuild", 0, *valid[1:], flags=flags, expected=2)
+            self.broker("rebuild", slot, "-", guid, size, flags=flags, expected=2)
+            self.broker("rebuild", slot, old_uuid, 2**64, size, flags=flags, expected=2)
+            self.broker("rebuild", slot, old_uuid, guid, "+1", flags=flags, expected=2)
+            self.broker("rebuild", *valid, refs=refs_with_omission, flags=flags, expected=1)
+            self.broker("plan-rebuild", *valid, refs=refs_with_omission, expected=1)
+            self.broker("rebuild", slot, replacement.partition_uuid.lower(), guid, size,
+                        flags=flags, expected=1)
+        with self.subTest(rebuild="identity and size"):
+            self.broker("plan-rebuild", slot, old_uuid, wrong_guid, size, expected=1)
+            self.broker("rebuild", slot, old_uuid, wrong_guid, size, flags=flags, expected=1)
+            self.broker("plan-rebuild", slot, old_uuid, guid, size + 4096, expected=1)
+            self.broker("rebuild", slot, old_uuid, guid, size + 4096, flags=flags, expected=1)
+        plan = self.broker("plan-rebuild", *valid)
+        self.assertIn(f"Rebuild plan verified for {self.pool} (slot {slot})", plan)
+        for image in reversed(self.images):
+            self.detach(image)
+        self.assertEqual([digest(image.path) for image in self.fixtures], before,
+                         "Refusals or the read-only rebuild plan changed a fixture")
+
+        for image in reversed(self.images):
+            self.attach(image)
+        complete = self.broker("rebuild", *valid, flags=flags, timeout=REBUILD_TIMEOUT)
+        self.assertIn(f"Rebuild complete for {self.pool} (slot {slot})", complete)
+        for image in reversed(self.images):
+            self.detach(image)
+        self.assertNotEqual(digest(replacement.path), before[-1], "Replacement stayed blank")
+        self.assertEqual(digest(old.path), before[missing_slot], "The old fixture changed")
+
+    def destroy_virtual_pool(self, guid):
+        for image in reversed(self.images):
+            self.detach(image)
+        before = self.hashes()
+        for image in self.images:
+            self.attach(image)
+        flags = ("--confirm-destroy-pool",)
+        refs_with_omission = [image.partition_uuid for image in self.images]
+        refs_with_omission[0] = "-"
+        wrong_guid = guid - 1 if guid > 1 else guid + 1
+        with self.subTest(destroy="refusals"):
+            self.broker("destroy", guid, expected=2)
+            self.broker("destroy", guid, flags=("--confirm-destroy",), expected=2)
+            self.broker("destroy", guid, refs=refs_with_omission, flags=flags, expected=1)
+            self.broker("destroy", wrong_guid, flags=flags, expected=1)
+            for image in reversed(self.images):
+                self.detach(image)
+            self.assertEqual(self.hashes(), before, "Refused destroy changed a fixture")
+            for image in self.images:
+                self.attach(image)
+            self.assertEqual(self.assert_status(), guid)
+        with self.subTest(destroy="export and refuse reimport"):
+            complete = self.broker("destroy", guid, flags=flags)
+            self.assertIn(f"Destroyed pool {self.pool}", complete)
+            for image in reversed(self.images):
+                self.detach(image)
+            for image in self.images:
+                self.attach(image)
+            for operation in ("status", "serve-ro"):
+                failure = self.operator(operation, expected=1)
+                self.assertRegex(failure, r"(?m)^disk pool: .* \([1-9][0-9]*\)$")
 
 
 if __name__ == "__main__":
