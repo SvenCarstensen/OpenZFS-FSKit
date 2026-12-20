@@ -74,6 +74,27 @@ int zfs_fskit_enable_test_writes(const char *_Nonnull pool,
     size_t count);
 void zfs_fskit_disable_test_writes(const char *_Nonnull pool);
 
+#define	ZFS_FSKIT_DISK_VDEVS	4
+#define	ZFS_FSKIT_DISK_ASHIFT	12
+#define	ZFS_FSKIT_DISK_MARKER	"openzfs-fskit-block-v1"
+#define	ZFS_FSKIT_DISK_PROPERTY	"org.openzfs.fskit:backend"
+
+typedef struct zfs_fskit_disk {
+	const char *_Nonnull path;
+	int fd;
+	dev_t device;
+	uint64_t guid;
+} zfs_fskit_disk_t;
+
+/* Compare an open raw partition descriptor with its current device node. */
+int zfs_fskit_disk_identity(const char *_Nonnull path, int fd,
+    dev_t *_Nonnull device);
+int zfs_fskit_check_disk_pool(const char *_Nonnull pool, uint64_t guid,
+    uint64_t top_guid, const zfs_fskit_disk_t *_Nonnull disks);
+/* Registers the four pinned writable members. Disable before export. */
+int zfs_fskit_enable_disk_writes(const char *_Nonnull pool, uint64_t guid,
+    uint64_t top_guid, const zfs_fskit_disk_t *_Nonnull disks);
+
 /* ------------------------------------------------------------------ */
 /* Pool probe / import / export */
 /* ------------------------------------------------------------------ */

@@ -1658,12 +1658,9 @@ zil_lwb_write_done(zio_t *zio)
 		vdev_t *vd = vdev_lookup_top(spa, zv->zv_vdev);
 		if (vd != NULL) {
 			/*
-			 * The "ZIO_FLAG_DONT_PROPAGATE" is currently
-			 * always used within "zio_flush". This means,
-			 * any errors when flushing the vdev(s), will
-			 * (unfortunately) not be handled correctly,
-			 * since these "zio_flush" errors will not be
-			 * propagated up to "zil_lwb_flush_vdevs_done".
+			 * zio_flush() propagates errors from FSKit pinned
+			 * disks to zil_lwb_flush_vdevs_done(). Other vdevs
+			 * use ZIO_FLAG_DONT_PROPAGATE.
 			 */
 			zio_flush(lwb->lwb_root_zio, vd);
 		}

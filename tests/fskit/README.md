@@ -29,12 +29,32 @@ the same images, verified the payload and completed a scrub. This covers one
 post-sync interruption. It does not establish power-loss safety, recovery
 during a resilver or durability of unsynchronized writes.
 
+## Direct device tests
+
+The [disk selector](test_disks.py) uses simulated inventories in the
+standard suite. The optional target below attaches four temporary GPT disk
+images, uses the macOS raw character devices and requires no administrator
+privileges. Run it from an in-tree build. Its images are disposable.
+
+```sh
+make check-fskit-disks
+```
+
+A separate integration run on four raw HDI partitions created a RAIDZ1 pool
+with disk vdevs and 4 KiB alignment. It wrote 8,388,670 bytes, exported,
+scrubbed, imported read-only, verified all bytes, and then removed the test
+file on a writable import. The broker refused duplicate UUIDs, a second
+active session, and an attempt to overwrite the pool. Reversing UUID order
+preserved the correct topology. SHA-256 digests of all four images were
+unchanged across read-only operations and rejected writes.
+
 ## Coverage limits
 
 The callback tests invoke FSKit directly. The live test supplies the task
 options and mutable buffer in process. There was no signed ExtensionKit
 installation, App Group sandbox validation, kernel-managed item receipt,
 Finder mount or independent OpenZFS compatibility test. The automated suite
-uses no physical SSDs as targets.
+uses no physical SSDs as targets. The direct-device path currently requires
+all four members. The destructive failure tests cover file vdevs only.
 The SDK reports deprecated FSKit Operations protocols. The build retains
 them for the existing block-resource client. This is a development result.

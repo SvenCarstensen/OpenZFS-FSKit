@@ -1846,8 +1846,13 @@ vdev_uberblock_sync_list(vdev_t **svd, int svdcount, uberblock_t *ub, int flags)
 		}
 	}
 
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+	int error = zio_wait(zio);
+	if (error != 0)
+		return (error);
+#else
 	(void) zio_wait(zio);
-
+#endif
 	return (good_writes >= 1 ? 0 : EIO);
 }
 
@@ -2017,9 +2022,13 @@ vdev_label_sync_list(spa_t *spa, int l, uint64_t txg, int flags)
 			sav[i]->sav_label_sync = B_FALSE;
 	}
 
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+	int flush_error = zio_wait(zio);
+	return (error != 0 ? error : flush_error);
+#else
 	(void) zio_wait(zio);
-
 	return (error);
+#endif
 }
 
 /*
@@ -2092,7 +2101,12 @@ retry:
 	    vd = txg_list_next(&spa->spa_vdev_txg_list, vd, TXG_CLEAN(txg)))
 		zio_flush(zio, vd);
 
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+	if ((error = zio_wait(zio)) != 0)
+		goto retry;
+#else
 	(void) zio_wait(zio);
+#endif
 
 	/*
 	 * Sync out the even labels (L0, L2) for every dirty vdev.  If the

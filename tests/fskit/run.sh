@@ -41,6 +41,7 @@ mkdir "$work/pool" "$work/fs"
 ./fskit-frontend-test
 ./fskit-activator-test "$work"
 python3 "$suite/test_ssds.py"
+python3 "$suite/test_disks.py"
 python3 "$suite/test_local.py"
 python3 "$suite/test_sized.py"
 "$suite/test_package.sh" "$PWD"

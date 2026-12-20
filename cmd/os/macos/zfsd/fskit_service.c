@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: CDDL-1.0
 /*
- * Foreground, unprivileged service for a single four-file test pool.
+ * Foreground, unprivileged service for a single four-member RAIDZ1 pool.
  * Management is deliberately offline. The mount socket cannot import,
  * replace, export, run arbitrary ioctls or choose host-side paths.
  */
@@ -18,10 +18,12 @@
 #include <unistd.h>
 #include <zfs_namecheck.h>
 #include "fskit_pool.h"
+#include "fskit_disks.h"
 #include "fskit_rpc.h"
 
 static volatile sig_atomic_t stopping;
 static bool read_only;
+static const int *disk_fds;
 
 static void
 terminate_service(int signo)
@@ -457,7 +459,10 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 	uint64_t guid;
 	if (pool_namecheck(pool, NULL, NULL))
 		return (EINVAL);
-	if (!strcmp(op, "recover")) {
+	if (disk_fds) {
+		err = fskit_pool_open_disks(pool, paths, disk_fds,
+		    !strcmp(op, "create"), read_only);
+	} else if (!strcmp(op, "recover")) {
 		const char *survivors[FSKIT_POOL_VDEVS];
 		int missing = 0;
 		for (int i = 0; i < FSKIT_POOL_VDEVS; i++) {
@@ -474,8 +479,7 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 			    bytes));
 		err = create_image(extra[0]);
 		return (err ? err : fskit_pool_recover(pool, survivors, extra[0]));
-	}
-	if (!strcmp(op, "create")) {
+	} else if (!strcmp(op, "create")) {
 		for (int i = 0; i < FSKIT_POOL_VDEVS; i++) {
 			struct stat st;
 			if (paths[i][0] != '/')
@@ -542,6 +546,72 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 	return (err ? err : export_err);
 }
 
+/* No path or executable is accepted as a disk capability. Recheck the
+ * four inherited device descriptors and claims under the service UID. */
+static int
+disk_request(int argc, char **argv)
+{
+	bool image = !strcmp(argv[1], "--virtual-fds");
+	if (argc != 12 && argc != 13)
+		return (EINVAL);
+	const char *op = argv[2];
+	bool serving = !strcmp(op, "serve") || !strcmp(op, "serve-ro");
+	bool create = !strcmp(op, "create-confirmed");
+	bool snapshot = !strcmp(op, "snapshot");
+	if (argc != 12 + snapshot ||
+	    (!serving && !create && !snapshot && strcmp(op, "status") &&
+	    strcmp(op, "scrub")) || pool_namecheck(argv[3], NULL, NULL))
+		return (EINVAL);
+	read_only = !strcmp(op, "status") || !strcmp(op, "serve-ro");
+	fskit_disk_t set[FSKIT_DISKS], again[FSKIT_DISKS];
+	int fds[FSKIT_DISKS];
+	const char *paths[FSKIT_DISKS];
+	int err = fskit_disk_resolve(argv + 4, image, true, set);
+	if (err)
+		return (err);
+	for (int i = 0; i < FSKIT_DISKS; i++) {
+		char *end;
+		long n = strtol(argv[i + 8], &end, 10);
+		if (n < 3 || n > INT_MAX || *end)
+			return (EINVAL);
+		fds[i] = (int)n;
+		if ((err = fskit_disk_check(&set[i], fds[i])) != 0)
+			return (err);
+		if (fcntl(fds[i], F_SETFD, FD_CLOEXEC))
+			return (errno);
+		paths[i] = set[i].path;
+	}
+	if (serving) {
+		struct sigaction sa = { .sa_handler = terminate_service };
+		sigemptyset(&sa.sa_mask);
+		if (sigaction(SIGTERM, &sa, NULL) || sigaction(SIGINT, &sa, NULL))
+			return (errno);
+	}
+	err = fskit_disk_claim(set);
+	if (!err)
+		err = fskit_disk_resolve(argv + 4, image, true, again);
+	for (int i = 0; i < FSKIT_DISKS && !err; i++) {
+		if (set[i].parent != again[i].parent ||
+		    set[i].partition != again[i].partition)
+			err = ENODEV;
+		else
+			err = fskit_disk_check(&again[i], fds[i]);
+	}
+	if (!err && stopping)
+		err = EINTR;
+	if (!err && !(err = fskit_pool_init())) {
+		disk_fds = fds;
+		err = run(create ? "create" : serving ? "serve" : op,
+		    argv[3], paths, argv + 12, 0);
+		fskit_pool_fini();
+		disk_fds = NULL;
+	}
+	for (int i = 0; i < FSKIT_DISKS; i++)
+		close(fds[i]);
+	fskit_disk_release();
+	return (err);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -551,6 +621,12 @@ main(int argc, char **argv)
 		return (1);
 	}
 	const char *op = argc > 1 ? argv[1] : "";
+	if (!strcmp(op, "--disk-fds") || !strcmp(op, "--virtual-fds")) {
+		int rc = disk_request(argc, argv);
+		if (rc)
+			fprintf(stderr, "disk pool: %s (%d)\n", strerror(rc), rc);
+		return (rc ? 1 : 0);
+	}
 	uint64_t bytes = 0;
 	read_only = !strcmp(op, "serve-ro") || !strcmp(op, "status");
 	if (!strcmp(op, "serve-ro"))

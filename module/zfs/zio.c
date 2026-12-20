@@ -55,6 +55,10 @@
 #include <sys/dsl_crypt.h>
 #include <cityhash.h>
 
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+#include <sys/vdev_file.h>
+#endif
+
 /*
  * ==========================================================================
  * I/O type descriptions
@@ -1728,13 +1732,17 @@ zio_vdev_delegated_io(vdev_t *vd, uint64_t offset, abd_t *data, uint64_t size,
 void
 zio_flush(zio_t *pio, vdev_t *vd)
 {
-	const zio_flag_t flags = ZIO_FLAG_CANFAIL | ZIO_FLAG_DONT_PROPAGATE |
+	zio_flag_t flags = ZIO_FLAG_CANFAIL | ZIO_FLAG_DONT_PROPAGATE |
 	    ZIO_FLAG_DONT_RETRY;
 
 	if (vd->vdev_nowritecache)
 		return;
 
 	if (vd->vdev_children == 0) {
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+		if (vdev_file_is_pinned_disk(vd) && vdev_writeable(vd))
+			flags &= ~ZIO_FLAG_DONT_PROPAGATE;
+#endif
 		zio_nowait(zio_create(pio, vd->vdev_spa, 0, NULL, NULL, 0, 0,
 		    NULL, NULL, ZIO_TYPE_FLUSH, ZIO_PRIORITY_NOW, flags, vd, 0,
 		    NULL, ZIO_STAGE_OPEN, ZIO_FLUSH_PIPELINE));

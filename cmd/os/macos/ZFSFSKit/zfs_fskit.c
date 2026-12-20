@@ -64,7 +64,7 @@
 #include <libzfs.h>
 #include <libzutil.h>
 
-/* Serializes namespace transactions, lookups, and test pool registration. */
+/* Serializes namespace transactions, lookups, and write registration. */
 static pthread_mutex_t bridge_lock = PTHREAD_MUTEX_INITIALIZER;
 static spa_mode_t bridge_mode;
 
@@ -988,6 +988,9 @@ typedef struct writable_dataset {
 	uint64_t unlinked_obj;
 	test_vdev_t *vdevs;
 	size_t vdev_count;
+	uint64_t top_guid;
+	zfs_fskit_disk_t disks[ZFS_FSKIT_DISK_VDEVS];
+	size_t disk_count;
 } writable_dataset_t;
 
 static writable_dataset_t *writable_datasets;
@@ -1010,6 +1013,10 @@ free_writable_dataset(writable_dataset_t *ds)
 		dmu_objset_disown(ds->os, B_FALSE, ds);
 	for (size_t i = 0; i < ds->vdev_count; i++)
 		free(ds->vdevs[i].path);
+	for (size_t i = 0; i < ds->disk_count; i++) {
+		(void) close(ds->disks[i].fd);
+		free((char *)ds->disks[i].path);
+	}
 	free(ds->vdevs);
 	free(ds->name);
 	free(ds);
@@ -1062,13 +1069,112 @@ test_vdev_in_manifest(const writable_dataset_t *ds, const vdev_t *vdev)
 	return (false);
 }
 
+int
+zfs_fskit_disk_identity(const char *path, int fd, dev_t *device)
+{
+	struct stat node, opened;
+
+	if (!libzpool_disk_path(path))
+		return (EINVAL);
+#ifdef stat
+	if (lstat(path, &node.__os) != 0 || fstat(fd, &opened) != 0)
+		return (errno);
+	dev_t node_device = node.__os.st_rdev, fd_device = opened.__os.st_rdev;
+#else
+	if (lstat(path, &node) != 0 || fstat(fd, &opened) != 0)
+		return (errno);
+	dev_t node_device = node.st_rdev, fd_device = opened.st_rdev;
+#endif
+	if (!S_ISCHR(node.st_mode) || !S_ISCHR(opened.st_mode) ||
+	    node_device != fd_device || node.st_dev != opened.st_dev ||
+	    node.st_ino != opened.st_ino)
+		return (EPERM);
+	*device = fd_device;
+	return (0);
+}
+
+/* The labels are checked by the pool service before opening the SPA. */
+static bool
+disk_vdevs_match(spa_t *spa, uint64_t top_guid, const zfs_fskit_disk_t *disks)
+{
+	vdev_t *root = spa->spa_root_vdev;
+
+	if (root == NULL || root->vdev_ops != &vdev_root_ops || root->vdev_id != 0 ||
+	    root->vdev_children != 1 || spa->spa_spares.sav_count != 0 ||
+	    spa->spa_l2cache.sav_count != 0 || spa->spa_config_splitting != NULL)
+		return (false);
+	vdev_t *top = root->vdev_child[0];
+	if (top == NULL || top->vdev_ops != &vdev_raidz_ops ||
+	    top->vdev_id != 0 || top->vdev_guid != top_guid ||
+	    top->vdev_ashift != ZFS_FSKIT_DISK_ASHIFT || vdev_get_nparity(top) != 1 ||
+	    top->vdev_islog || top->vdev_noalloc || top->vdev_removing ||
+	    top->vdev_rz_expanding || top->vdev_alloc_bias != VDEV_BIAS_NONE ||
+	    top->vdev_children != ZFS_FSKIT_DISK_VDEVS)
+		return (false);
+
+	for (size_t i = 0; i < ZFS_FSKIT_DISK_VDEVS; i++) {
+		vdev_t *leaf = top->vdev_child[i];
+		const zfs_fskit_disk_t *disk = &disks[i];
+
+		if (leaf == NULL || leaf->vdev_ops != &vdev_disk_ops ||
+		    leaf->vdev_children != 0 || leaf->vdev_path == NULL ||
+		    leaf->vdev_islog || leaf->vdev_isspare || leaf->vdev_isl2cache ||
+		    (leaf->vdev_wholedisk != 0 && leaf->vdev_wholedisk != UINT64_MAX) ||
+		    leaf->vdev_id != i || leaf->vdev_guid != disk->guid ||
+		    strcmp(leaf->vdev_path, disk->path) != 0)
+			return (false);
+		dev_t device;
+		if (zfs_fskit_disk_identity(disk->path, disk->fd, &device) != 0 ||
+		    device != disk->device)
+			return (false);
+	}
+	return (true);
+}
+
 static int
-verify_test_pool(const writable_dataset_t *ds, spa_t *spa)
+check_disk_pool(spa_t *spa, uint64_t guid, uint64_t top_guid,
+    const zfs_fskit_disk_t *disks)
+{
+	spa_config_enter(spa, SCL_CONFIG | SCL_STATE, FTAG, RW_READER);
+	bool verified = spa_guid(spa) == guid &&
+	    disk_vdevs_match(spa, top_guid, disks);
+	spa_config_exit(spa, SCL_CONFIG | SCL_STATE, FTAG);
+	return (verified ? 0 : EPERM);
+}
+
+int
+zfs_fskit_check_disk_pool(const char *pool, uint64_t guid, uint64_t top_guid,
+    const zfs_fskit_disk_t *disks)
+{
+	spa_t *spa;
+	int error = spa_open(pool, &spa, FTAG);
+	if (error != 0)
+		return (error);
+	error = check_disk_pool(spa, guid, top_guid, disks);
+	if (error == 0) {
+		const char marker[] = ZFS_FSKIT_DISK_MARKER;
+		char value[sizeof (marker)] = { 0 };
+
+		/* The MOS property independently confirms the label comment. */
+		if (spa->spa_pool_props_object == 0 ||
+		    zap_lookup(spa->spa_meta_objset, spa->spa_pool_props_object,
+		    ZFS_FSKIT_DISK_PROPERTY, 1, sizeof (value), value) != 0 ||
+		    memcmp(value, marker, sizeof (value)) != 0)
+			error = EPERM;
+	}
+	spa_close(spa, FTAG);
+	return (error);
+}
+
+static int
+verify_writable_pool(const writable_dataset_t *ds, spa_t *spa)
 {
 	if (!spa_writeable(spa))
 		return (EROFS);
 	if (spa_suspended(spa))
 		return (EIO);
+	if (ds->disk_count != 0)
+		return (check_disk_pool(spa, ds->guid, ds->top_guid, ds->disks));
 
 	spa_config_enter(spa, SCL_CONFIG | SCL_STATE, FTAG, RW_READER);
 	bool verified = spa_guid(spa) == ds->guid &&
@@ -1105,9 +1211,10 @@ verify_write_properties(const char *pool, objset_t *os)
 	return (0);
 }
 
-int
-zfs_fskit_enable_test_writes(const char *pool, uint64_t expected_guid,
-    const char *const *vdev_paths, size_t count)
+static int
+enable_writes(const char *pool, uint64_t expected_guid,
+    const char *const *vdev_paths, size_t count, uint64_t top_guid,
+    const zfs_fskit_disk_t *disks)
 {
 	if (pool[0] == '\0' || strpbrk(pool, "/@#") != NULL ||
 	    expected_guid == 0 || count == 0)
@@ -1130,11 +1237,13 @@ zfs_fskit_enable_test_writes(const char *pool, uint64_t expected_guid,
 		return (ENOMEM);
 	}
 	ds->guid = expected_guid;
+	ds->top_guid = top_guid;
 	ds->name = strdup(pool);
-	ds->vdevs = calloc(count, sizeof (*ds->vdevs));
-	if (ds->name == NULL || ds->vdevs == NULL)
+	if (disks == NULL)
+		ds->vdevs = calloc(count, sizeof (*ds->vdevs));
+	if (ds->name == NULL || (disks == NULL && ds->vdevs == NULL))
 		error = ENOMEM;
-	for (size_t i = 0; error == 0 && i < count; i++) {
+	for (size_t i = 0; error == 0 && disks == NULL && i < count; i++) {
 		struct stat st;
 		error = stat_test_vdev(vdev_paths[i], &st);
 		if (error != 0)
@@ -1148,10 +1257,27 @@ zfs_fskit_enable_test_writes(const char *pool, uint64_t expected_guid,
 			.path = path, .device = st.st_dev, .inode = st.st_ino
 		};
 	}
+	for (size_t i = 0; error == 0 && disks != NULL && i < count; i++) {
+		int fd = fcntl(disks[i].fd, F_DUPFD_CLOEXEC, 0);
+		if (fd < 0) {
+			error = errno;
+			break;
+		}
+		int flags = fcntl(fd, F_GETFL);
+		char *path = strdup(disks[i].path);
+		ds->disks[ds->disk_count++] = disks[i];
+		ds->disks[i].fd = fd;
+		ds->disks[i].path = path;
+		if (flags < 0 || (flags & O_ACCMODE) != O_RDWR ||
+		    (flags & O_APPEND) != 0)
+			error = EACCES;
+		else if (path == NULL)
+			error = ENOMEM;
+	}
 
 	spa_t *spa;
 	if (error == 0 && (error = spa_open(pool, &spa, ds)) == 0) {
-		error = verify_test_pool(ds, spa);
+		error = verify_writable_pool(ds, spa);
 		spa_close(spa, ds);
 	}
 
@@ -1192,6 +1318,24 @@ zfs_fskit_enable_test_writes(const char *pool, uint64_t expected_guid,
 	return (error);
 }
 
+int
+zfs_fskit_enable_test_writes(const char *pool, uint64_t expected_guid,
+    const char *const *vdev_paths, size_t count)
+{
+	return (enable_writes(pool, expected_guid, vdev_paths, count, 0, NULL));
+}
+
+int
+zfs_fskit_enable_disk_writes(const char *pool, uint64_t guid, uint64_t top_guid,
+    const zfs_fskit_disk_t *disks)
+{
+	int error = zfs_fskit_check_disk_pool(pool, guid, top_guid, disks);
+	if (error != 0)
+		return (error);
+	return (enable_writes(pool, guid, NULL, ZFS_FSKIT_DISK_VDEVS, top_guid,
+	    disks));
+}
+
 void
 zfs_fskit_disable_test_writes(const char *pool)
 {
@@ -1223,7 +1367,7 @@ begin_mutation(const char *pool, writable_dataset_t **ds_out)
 {
 	pthread_mutex_lock(&bridge_lock);
 	writable_dataset_t *ds = find_writable_dataset(pool);
-	int error = ds != NULL ? verify_test_pool(ds, ds->os->os_spa) : EROFS;
+	int error = ds != NULL ? verify_writable_pool(ds, ds->os->os_spa) : EROFS;
 	if (error != 0)
 		pthread_mutex_unlock(&bridge_lock);
 	else
@@ -2214,7 +2358,7 @@ zfs_fskit_sync(const char *pool)
 	writable_dataset_t *ds = find_writable_dataset(pool);
 	int error = 0;
 	if (ds != NULL) {
-		error = verify_test_pool(ds, ds->os->os_spa);
+		error = verify_writable_pool(ds, ds->os->os_spa);
 		if (error == 0) {
 			error = txg_wait_synced_flags(dmu_objset_pool(ds->os), 0,
 			    TXG_WAIT_SUSPEND);

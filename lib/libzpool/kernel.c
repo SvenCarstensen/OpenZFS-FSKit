@@ -58,6 +58,10 @@
 
 #ifdef FSKIT
 #include <os/log.h>
+#ifdef __APPLE__
+#include <sys/disk.h>
+#include <sys/ioctl.h>
+#endif
 #endif
 
 /*
@@ -551,6 +555,80 @@ kernel_set_file_open_hook(libzpool_file_open_t *hook)
 	file_open_hook = hook;
 }
 
+#ifdef __APPLE__
+boolean_t
+libzpool_disk_path(const char *path)
+{
+	static const char prefix[] = "/dev/rdisk";
+	const char *p;
+
+	if (path == NULL || strncmp(path, prefix, sizeof (prefix) - 1) != 0)
+		return (B_FALSE);
+	p = path + sizeof (prefix) - 1;
+	if (*p < '0' || *p > '9' || (*p == '0' && p[1] != 's'))
+		return (B_FALSE);
+	while (*p >= '0' && *p <= '9')
+		p++;
+	if (*p++ != 's' || *p < '1' || *p > '9')
+		return (B_FALSE);
+	while (*p >= '0' && *p <= '9')
+		p++;
+	return (*p == '\0');
+}
+
+int
+libzpool_disk_geometry(int fd, uint64_t *size, uint32_t *block_size)
+{
+	struct stat64 st;
+	uint32_t bytes;
+	uint64_t blocks;
+
+	if (fstat64(fd, &st) == -1)
+		return (errno);
+	if (!S_ISCHR(st.st_mode))
+		return (ENODEV);
+	if (ioctl(fd, DKIOCGETBLOCKSIZE, &bytes) == -1 ||
+	    ioctl(fd, DKIOCGETBLOCKCOUNT, &blocks) == -1)
+		return (errno);
+	if (bytes < SPA_MINBLOCKSIZE || bytes > (1U << LIBZPOOL_DISK_ASHIFT) ||
+	    !ISP2(bytes) || blocks == 0)
+		return (EINVAL);
+	if (blocks > INT64_MAX / bytes)
+		return (EOVERFLOW);
+
+	*size = blocks * bytes;
+	*block_size = bytes;
+	return (0);
+}
+
+int
+libzpool_disk_flush(int fd)
+{
+	int rc = ioctl(fd, DKIOCSYNCHRONIZECACHE, NULL);
+
+	if (rc == -1 && errno == EINTR)
+		rc = ioctl(fd, DKIOCSYNCHRONIZECACHE, NULL);
+	return (rc == -1 ? errno : 0);
+}
+
+static int
+zfs_file_disk_check_mode(int fd, int requested_mode)
+{
+	int flags = fcntl(fd, F_GETFL);
+	int fd_mode;
+
+	if (flags == -1)
+		return (errno);
+	fd_mode = flags & O_ACCMODE;
+	if ((flags & O_APPEND) ||
+	    (requested_mode != O_WRONLY && fd_mode == O_WRONLY))
+		return (EACCES);
+	if (requested_mode != O_RDONLY && fd_mode == O_RDONLY)
+		return (EROFS);
+	return (0);
+}
+#endif
+
 void
 kernel_set_zpl_create_hook(libzpool_zpl_create_t *hook)
 {
@@ -583,12 +661,42 @@ zfs_file_open(const char *path, int flags, int mode, zfs_file_t **fpp)
 	int old_umask = 0;
 	zfs_file_t *fp;
 	struct stat64 st;
+#if defined(FSKIT) && defined(__APPLE__)
+	uint32_t block_size = 0;
+	uint64_t disk_size = 0;
+	int requested_mode = flags & O_ACCMODE;
+#endif
 
 #ifdef FSKIT
 	if (file_open_hook != NULL) {
+#ifdef __APPLE__
+		boolean_t disk = libzpool_disk_path(path);
+
+		if (strncmp(path, "/dev/", 5) == 0 && !disk)
+			return (EACCES);
+		if (disk && ((flags & (O_CREAT | O_EXCL | O_TRUNC | O_APPEND)) ||
+		    requested_mode == O_ACCMODE))
+			return (EINVAL);
+#endif
 		err = file_open_hook(path, flags, &fd);
 		if (err != 0)
 			return (err);
+#ifdef __APPLE__
+		if (disk) {
+			err = zfs_file_disk_check_mode(fd, requested_mode);
+			if (err == 0)
+				err = libzpool_disk_geometry(fd, &disk_size,
+				    &block_size);
+		} else if (fstat64(fd, &st) == -1) {
+			err = errno;
+		} else if (!S_ISREG(st.st_mode)) {
+			err = ENODEV;
+		}
+		if (err != 0) {
+			(void) close(fd);
+			return (err);
+		}
+#endif
 		dump_fd = -1;
 		goto opened;
 	}
@@ -648,6 +756,11 @@ opened:
 	fp = umem_zalloc(sizeof (zfs_file_t), UMEM_NOFAIL);
 	fp->f_fd = fd;
 	fp->f_dump_fd = dump_fd;
+#if defined(FSKIT) && defined(__APPLE__)
+	fp->f_disk_size = disk_size;
+	fp->f_disk_block_size = block_size;
+	fp->f_disk_open_mode = requested_mode;
+#endif
 	*fpp = fp;
 
 	return (0);
@@ -662,6 +775,64 @@ zfs_file_close(zfs_file_t *fp)
 
 	umem_free(fp, sizeof (zfs_file_t));
 }
+
+#if defined(FSKIT) && defined(__APPLE__)
+/* A raw partition transfer is a single, complete positioned I/O. */
+static int
+zfs_file_disk_io(zfs_file_t *fp, void *read_buf, const void *write_buf,
+    size_t count, loff_t off, ssize_t *resid)
+{
+	uint32_t block_size = fp->f_disk_block_size;
+	boolean_t writing = write_buf != NULL;
+	const void *buf = writing ? write_buf : read_buf;
+	void *bounce = NULL;
+	ssize_t rc;
+	int error;
+
+	/* A duplicate can carry more access than this open requested. */
+	if (writing && fp->f_disk_open_mode == O_RDONLY)
+		return (EROFS);
+	if (!writing && fp->f_disk_open_mode == O_WRONLY)
+		return (EBADF);
+	if (buf == NULL)
+		return (EFAULT);
+	if (off < 0 || count == 0 || count > SSIZE_MAX ||
+	    !IS_P2ALIGNED(off, block_size) || !IS_P2ALIGNED(count, block_size) ||
+	    (uint64_t)off > fp->f_disk_size ||
+	    count > fp->f_disk_size - (uint64_t)off)
+		return (EINVAL);
+
+	if (!IS_P2ALIGNED((uintptr_t)buf, block_size)) {
+		error = posix_memalign(&bounce, block_size, count);
+		if (error != 0)
+			return (error);
+		if (writing)
+			memcpy(bounce, write_buf, count);
+	}
+
+	do {
+		if (writing) {
+			rc = pwrite64(fp->f_fd, bounce != NULL ? bounce : write_buf,
+			    count, off);
+		} else {
+			rc = pread64(fp->f_fd, bounce != NULL ? bounce : read_buf,
+			    count, off);
+		}
+	} while (rc == -1 && errno == EINTR);
+
+	if (rc == -1) {
+		error = errno;
+	} else {
+		error = (size_t)rc == count ? 0 : EIO;
+		if (resid != NULL)
+			*resid = count - rc;
+		if (error == 0 && !writing && bounce != NULL)
+			memcpy(read_buf, bounce, count);
+	}
+	free(bounce);
+	return (error);
+}
+#endif
 
 /*
  * Stateful write - use os internal file pointer to determine where to
@@ -679,6 +850,10 @@ zfs_file_write(zfs_file_t *fp, const void *buf, size_t count, ssize_t *resid)
 {
 	ssize_t rc;
 
+#if defined(FSKIT) && defined(__APPLE__)
+	if (fp->f_disk_block_size != 0)
+		return (EOPNOTSUPP);
+#endif
 	rc = write(fp->f_fd, buf, count);
 	if (rc < 0)
 		return (errno);
@@ -710,6 +885,10 @@ zfs_file_pwrite(zfs_file_t *fp, const void *buf,
 	ssize_t rc, split, done;
 	int sectors;
 
+#if defined(FSKIT) && defined(__APPLE__)
+	if (fp->f_disk_block_size != 0)
+		return (zfs_file_disk_io(fp, NULL, buf, count, pos, resid));
+#endif
 	/*
 	 * To simulate partial disk writes, we split writes into two
 	 * system calls so that the process can be killed in between.
@@ -764,6 +943,10 @@ zfs_file_read(zfs_file_t *fp, void *buf, size_t count, ssize_t *resid)
 {
 	int rc;
 
+#if defined(FSKIT) && defined(__APPLE__)
+	if (fp->f_disk_block_size != 0)
+		return (EOPNOTSUPP);
+#endif
 	rc = read(fp->f_fd, buf, count);
 	if (rc < 0)
 		return (errno);
@@ -794,6 +977,10 @@ zfs_file_pread(zfs_file_t *fp, void *buf, size_t count, loff_t off,
 {
 	ssize_t rc;
 
+#if defined(FSKIT) && defined(__APPLE__)
+	if (fp->f_disk_block_size != 0)
+		return (zfs_file_disk_io(fp, buf, NULL, count, off, resid));
+#endif
 	rc = pread64(fp->f_fd, buf, count, off);
 	if (rc < 0) {
 #ifdef __linux__
@@ -862,6 +1049,13 @@ zfs_file_getattr(zfs_file_t *fp, zfs_file_attr_t *zfattr)
 {
 	struct stat64 st;
 
+#if defined(FSKIT) && defined(__APPLE__)
+	if (fp->f_disk_block_size != 0) {
+		zfattr->zfa_size = fp->f_disk_size;
+		zfattr->zfa_mode = S_IFCHR;
+		return (0);
+	}
+#endif
 	if (fstat64_blk(fp->f_fd, &st) == -1)
 		return (errno);
 
@@ -884,6 +1078,10 @@ zfs_file_fsync(zfs_file_t *fp, int flags)
 {
 	(void) flags;
 
+#if defined(FSKIT) && defined(__APPLE__)
+	if (fp->f_disk_block_size != 0)
+		return (libzpool_disk_flush(fp->f_fd));
+#endif
 	if (fsync(fp->f_fd) < 0)
 		return (errno);
 

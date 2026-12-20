@@ -12,7 +12,7 @@ if BUILD_FSKIT
 # The fskit-lab target builds the .appex, the service and test programs.
 #
 
-noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files
+noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files zfs-fskit-disks
 check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
 	fskit-volume-test fskit-frontend-test fskit-activator-test
 
@@ -56,11 +56,17 @@ fskit_engine = %D%/zfs_fskit.c %D%/zfs_fskit.h
 fskit_pool = $(fskit_engine) cmd/os/macos/zfsd/fskit_pool.c cmd/os/macos/zfsd/fskit_pool.h
 fskit_flags = $(AM_CPPFLAGS) $(LIBZPOOL_CPPFLAGS) -I$(srcdir)/%D% -I$(srcdir)/cmd/os/macos/zfsd
 
-zfs_fskit_pool_SOURCES = $(fskit_pool) $(fskit_common) cmd/os/macos/zfsd/fskit_service.c
+fskit_disks = cmd/os/macos/zfsd/fskit_disks.c cmd/os/macos/zfsd/fskit_disks.h
+zfs_fskit_disks_SOURCES = $(fskit_disks) cmd/os/macos/zfsd/fskit_broker.c
+zfs_fskit_disks_CPPFLAGS = -I$(srcdir)/cmd/os/macos/zfsd
+zfs_fskit_disks_CFLAGS = -Wall -Wextra -std=gnu99
+zfs_fskit_disks_LDFLAGS = -framework IOKit -framework CoreFoundation -framework DiskArbitration
+
+zfs_fskit_pool_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) cmd/os/macos/zfsd/fskit_service.c
 zfs_fskit_pool_CPPFLAGS = $(fskit_flags) $(fskit_group)
 zfs_fskit_pool_OBJCFLAGS = -fobjc-arc
 zfs_fskit_pool_LDADD = $(ZFSFSKit_LDADD)
-zfs_fskit_pool_LDFLAGS = -framework Foundation -framework IOKit -framework CoreFoundation
+zfs_fskit_pool_LDFLAGS = -framework Foundation $(zfs_fskit_disks_LDFLAGS)
 
 fskit_pool_test_SOURCES = $(fskit_pool) tests/fskit/test_pool.c
 fskit_pool_test_CPPFLAGS = $(fskit_flags)
@@ -152,15 +158,21 @@ clean-local:
 dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	scripts/fskit-package.sh scripts/fskit-package.py scripts/fskit-ssds.py \
 	scripts/fskit-local.py tests/fskit/test_local.py tests/fskit/LOCAL.md \
+	scripts/fskit-disks.py tests/fskit/test_disks.py tests/fskit/DISKS.md \
+	tests/fskit/block_fixture.py tests/fskit/test_virtual_disks.py \
 	tests/fskit/test_package.sh tests/fskit/test_package_profiles.py \
 	tests/fskit/test_ssds.py tests/fskit/test_sized.py tests/fskit/SSDS.md \
 	%D%/packaging/README.md \
 	%D%/Info.plist %D%/ZFSFSKit.entitlements %D%/zfs-fskit-pool.entitlements
 
-.PHONY: fskit-lab check-fskit
-fskit-lab: $(APPEX_PLIST) ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files $(check_PROGRAMS)
+.PHONY: fskit-lab check-fskit check-fskit-disks
+fskit-lab: $(APPEX_PLIST) ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files zfs-fskit-disks $(check_PROGRAMS)
 
 check-fskit: fskit-lab
 	$(SHELL) $(srcdir)/tests/fskit/run.sh
+
+# Separate opt-in because this attaches temporary, unmounted disk images.
+check-fskit-disks: fskit-lab
+	python3 -B $(srcdir)/tests/fskit/test_virtual_disks.py
 
 endif # BUILD_FSKIT

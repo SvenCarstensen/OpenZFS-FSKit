@@ -40,6 +40,11 @@ typedef off_t loff_t;
 typedef struct zfs_file {
 	int f_fd;
 	int f_dump_fd;
+#if defined(FSKIT) && defined(__APPLE__)
+	uint64_t f_disk_size;
+	uint32_t f_disk_block_size;
+	int f_disk_open_mode;
+#endif
 } zfs_file_t;
 #elif defined(__linux__) || defined(__FreeBSD__)
 typedef struct file zfs_file_t;

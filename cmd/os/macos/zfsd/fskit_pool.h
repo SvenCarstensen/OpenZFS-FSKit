@@ -25,6 +25,15 @@ int fskit_pool_import(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS]);
 int fskit_pool_import_readonly(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS]);
+/*
+ * Open a RAIDZ1 pool on four validated, exclusively claimed raw GPT
+ * partition descriptors. The caller retains ownership of its descriptors
+ * and claims and must keep the claims until the pool is exported.
+ * The descriptors must be O_RDWR for writes or O_RDONLY for read-only use.
+ */
+int fskit_pool_open_disks(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], int create, int read_only);
 /* Allocate new files with O_EXCL and keep their descriptors pinned through
  * initialization. Sizes are bytes, not sectors or MiB. */
 int fskit_pool_create_sized(const char *pool,

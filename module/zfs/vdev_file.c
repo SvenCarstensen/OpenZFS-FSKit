@@ -35,6 +35,10 @@
 #include <sys/abd.h>
 #include <sys/stat.h>
 
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+#include <libzpool.h>
+#endif
+
 /*
  * Virtual device vector for files.
  */
@@ -94,6 +98,19 @@ vdev_file_open_mode(spa_mode_t spa_mode)
 
 	return (mode | O_LARGEFILE);
 }
+
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+boolean_t
+vdev_file_is_pinned_disk(vdev_t *vd)
+{
+	if (vd->vdev_ops != &vdev_disk_ops)
+		return (B_FALSE);
+
+	vdev_file_t *vf = vd->vdev_tsd;
+	return (vf != NULL && vf->vf_file != NULL &&
+	    vf->vf_file->f_disk_block_size != 0);
+}
+#endif
 
 static int
 vdev_file_open(vdev_t *vd, uint64_t *psize, uint64_t *max_psize,
@@ -185,6 +202,18 @@ skip_open:
 	*logical_ashift = vdev_file_logical_ashift;
 	*physical_ashift = vdev_file_physical_ashift;
 
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+	if (vf->vf_file->f_disk_block_size != 0) {
+		if (vd->vdev_ops != &vdev_disk_ops) {
+			vd->vdev_stat.vs_aux = VDEV_AUX_OPEN_FAILED;
+			return (SET_ERROR(ENODEV));
+		}
+		vd->vdev_nonrot = B_FALSE;
+		vd->vdev_has_trim = B_FALSE;
+		*logical_ashift = highbit64(vf->vf_file->f_disk_block_size) - 1;
+		*physical_ashift = LIBZPOOL_DISK_ASHIFT;
+	}
+#endif
 	return (0);
 }
 
@@ -247,6 +276,11 @@ vdev_file_io_fsync(void *arg)
 
 	zio->io_error = zfs_file_fsync(vf->vf_file, O_SYNC | O_DSYNC);
 
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+	/* ENOTSUP would disable later flushes and clear this error. */
+	if (zio->io_error == ENOTSUP && vdev_file_is_pinned_disk(zio->io_vd))
+		zio->io_error = SET_ERROR(EIO);
+#endif
 	zio_interrupt(zio);
 }
 
@@ -281,7 +315,11 @@ vdev_file_io_start(zio_t *zio)
 			return;
 		}
 
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+		if (zfs_nocacheflush && !vdev_file_is_pinned_disk(vd)) {
+#else
 		if (zfs_nocacheflush) {
+#endif
 			zio_interrupt(zio);
 			return;
 		}
@@ -352,6 +390,9 @@ vdev_ops_t vdev_disk_ops = {
 	.vdev_op_open = vdev_file_open,
 	.vdev_op_close = vdev_file_close,
 	.vdev_op_psize_to_asize = vdev_default_asize,
+#if defined(FSKIT) && defined(__APPLE__)
+	.vdev_op_asize_to_psize = vdev_default_psize,
+#endif
 	.vdev_op_min_asize = vdev_default_min_asize,
 	.vdev_op_min_alloc = NULL,
 	.vdev_op_io_start = vdev_file_io_start,

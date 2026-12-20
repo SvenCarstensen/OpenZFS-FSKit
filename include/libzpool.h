@@ -49,6 +49,15 @@ _LIBZPOOL_H void kernel_fini(void);
 typedef int libzpool_file_open_t(const char *, int, int *);
 _LIBZPOOL_H void kernel_set_file_open_hook(libzpool_file_open_t *);
 
+#ifdef __APPLE__
+#define	LIBZPOOL_DISK_ASHIFT	12
+
+/* A raw GPT slice path and operations on its previously pinned descriptor. */
+_LIBZPOOL_H boolean_t libzpool_disk_path(const char *);
+_LIBZPOOL_H int libzpool_disk_geometry(int, uint64_t *, uint32_t *);
+_LIBZPOOL_H int libzpool_disk_flush(int);
+#endif
+
 struct objset;
 struct dmu_tx;
 typedef void libzpool_zpl_create_t(struct objset *, nvlist_t *, struct dmu_tx *);

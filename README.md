@@ -4,12 +4,13 @@ This experimental branch adds a user-space RAIDZ1 service and a writable
 FSKit client to the [upstream FSKit prototype](https://github.com/openzfsonosx/openzfs-fork/tree/820288f3131f5aeb4782063f6324fb77db827b03).
 It runs the OpenZFS storage engine in an ordinary process on Apple Silicon.
 
-**Use only disposable test data.** The writable path uses four private
-regular files. The [SSD workflow](tests/fskit/SSDS.md) checks for four
-separate external USB SSDs and reserves one file on each APFS volume.
-The original block-device path stays read-only. Four images on a single
-drive share one failure domain. Even separate SSDs in one enclosure
-share power and the USB connection.
+**Use only disposable test data.** The service supports a RAIDZ1 pool
+using either four private files or four dedicated GPT partitions.
+[Direct disk mode](tests/fskit/DISKS.md) creates disk vdevs with 4 KiB
+alignment, without APFS or image files on the SSDs. The separate
+[APFS workflow](tests/fskit/SSDS.md) reserves one file on each volume.
+Four files on a single disk share one failure domain. Even separate SSDs
+in the same enclosure share power and a USB connection.
 
 ## Build and test
 
@@ -42,6 +43,33 @@ to inject errors. [The other](tests/fskit/test_volume.m) calls the URL and
 volume entry points with a live service, real OpenZFS and stand-ins for
 the options and mutable buffer supplied by FSKit. A system mount and Finder
 access still need testing on a signed development installation.
+
+## Direct block devices
+
+Run the optional integration tests on a Mac where attaching disposable HDI
+images is appropriate. This target uses the ordinary account and creates
+four new GPT images, each with a single ZFS partition.
+
+```sh
+make check-fskit-disks
+```
+
+For physical media, read the [device guide](tests/fskit/DISKS.md).
+Selection requires four distinct unmounted TerraMaster USB SSDs identified
+by partition UUID. The physical workflow invokes a small opener through
+sudo. It links only system frameworks, opens the selected character
+devices with exclusive locks and permanently drops privileges before
+executing the pool service. Keep the executable and its build directory
+under trusted control. Avoid running the pool service itself as root.
+
+The service obtains Disk Arbitration claims and verifies the open devices
+against the live IORegistry. Creation requires explicit confirmation
+and zeroed label areas. Writable import checks the pool read-only first,
+including its topology and the marker in the metadata object set.
+Device cache flush must succeed under the service account. All four
+members must be present. Replacement and degraded recovery are currently
+limited to the file workflow. A persistent storage error can suspend pool
+I/O. No automated disk recovery or restart policy is provided.
 
 ## Try a disposable pool
 
@@ -128,6 +156,8 @@ and exports the pool.
 
 The signed macOS host lets you add four images, start the helper, request
 a read-only or writable FSKit mount, reveal it in Finder and unmount it.
+The graphical image selector handles file pools. The block service is
+managed from the CLI, using its URL resource for a signed FSKit client.
 A mounted pool and its four underlying APFS volumes are distinct mounts.
 To show only the pool in Finder, first verify the signed host works, unmount
 the pool and wait for export. The underlying volumes can then be individually
@@ -139,9 +169,9 @@ mount rules or the visibility of any drive.
 ## Architecture and safety boundaries
 
 - [Pool code](cmd/os/macos/zfsd/fskit_pool.c) validates labels and the
-  four-member, single-parity topology. Each supplied label must carry the
-  `openzfs-fskit-lab-v1` pool comment before import. This prevents accidental
-  selection of an unrelated pool. A comment cannot authenticate an image.
+  four-member, single-parity topology. File and disk pools have different
+  markers that guard against accidental imports. A marker does not
+  authenticate untrusted media.
   The service keeps an exclusive lock on each
   image, rejects symlinks, aliases, and non-private files, and supplies
   duplicated descriptors to libzpool through an FSKit-only hook. A path
@@ -175,7 +205,7 @@ a common App Group and the host mount and extension module entitlements.
 The signed extension ignores `ZFS_FSKIT_SOCKET` and uses its App Group.
 
 Production use needs independent on-disk compatibility testing, real
-device arbitration, crash and power-loss tests, full attribute and ACL
+hardware failure testing, power-loss tests, full attribute and ACL
 semantics, extended attributes, multi-user access checks, multiple datasets,
 and deployment tests. The prototype has no zvol publication, background
 fault-monitoring service or general-purpose `zpool`/`zfs` compatibility.

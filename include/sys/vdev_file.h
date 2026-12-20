@@ -41,6 +41,9 @@ typedef struct vdev_file {
 extern void vdev_file_init(void);
 extern void vdev_file_fini(void);
 extern int vdev_file_os_io_start(zio_t *zio);
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+extern boolean_t vdev_file_is_pinned_disk(vdev_t *);
+#endif
 
 #ifdef	__cplusplus
 }
