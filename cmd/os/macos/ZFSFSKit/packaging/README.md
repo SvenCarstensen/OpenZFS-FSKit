@@ -40,13 +40,21 @@ separately during signed deployment.
 ## Apple Development or Developer ID signing
 
 Use the corresponding macOS profiles for three explicit App IDs. Every
-profile must authorize the same registered `group.*` App Group and signing
-certificate. The extension requires `com.apple.developer.fskit.fsmodule`
+profile must authorize the same concrete App Group and signing certificate.
+For a registered `group.<name>` identifier, each profile's App Groups
+allowlist must include that exact identifier. For a macOS
+`<TEAM_ID>.<reverse-DNS name>` identifier, use the exact signing Team ID
+as the prefix. Each profile may list the concrete identifier or the
+literal `<TEAM_ID>.*` entry. Pass the concrete identifier to both
+`--app-group` and `FSKIT_APP_GROUP`. The app's entitlement contains that
+concrete identifier.
+[App Groups on macOS](https://developer.apple.com/documentation/xcode/accessing-app-group-containers)
+
+The extension requires `com.apple.developer.fskit.fsmodule`
 and the host needs `com.apple.developer.fskit.mount` for the FSClient mount
 API. Apple's macOS capabilities table lists FSKit Module. Availability of
 the host mount entitlement depends on the Apple-issued host profile.
-[App Groups](https://developer.apple.com/documentation/xcode/accessing-app-group-containers)
-· [FSClient mount API](https://developer.apple.com/documentation/fskit/fsclient/mountsinglevolume%28resource%3Abundleid%3Aoptions%3Acompletionhandler%3A%29)
+[FSClient mount API](https://developer.apple.com/documentation/fskit/fsclient/mountsinglevolume%28resource%3Abundleid%3Aoptions%3Acompletionhandler%3A%29)
 · [macOS capabilities](https://developer.apple.com/help/account/reference/supported-capabilities-macos/)
 
 Set these variables in the local signing shell before running the commands.

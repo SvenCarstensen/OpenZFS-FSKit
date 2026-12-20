@@ -38,8 +38,8 @@ It checks descriptor identity, alignment, refusal to overwrite existing
 data, and reimport after the simulated devices are reordered and renumbered.
 It omits each of the four members in turn, reads back 131,083 bytes,
 and counts writes and requests to the missing device during each
-read-only session. The app, service and
-device opener have no dependency on that test library.
+read-only session. The app, service and device opener have no dependency
+on that test library.
 
 The optional target below attaches four temporary GPT disk
 images, uses the macOS raw character devices and requires no administrator
@@ -57,13 +57,23 @@ active session, and an attempt to overwrite the pool. Reversing UUID order
 preserved the correct topology. SHA-256 digests of all four images were
 unchanged across read-only operations and rejected writes.
 
+## Signed development build
+
+In a separate local check, Apple Development profiles for the host, module
+and pool service authorized this Mac and the same signing certificate.
+The three binaries used a concrete team-prefixed macOS App Group.
+Code signature and embedded profile checks passed. After the signed
+host launched, FSClient listed the extension. The signed pool service
+used its default App Group socket to accept a 524,307-byte test write.
+A second read-only session verified the payload and refused mutations.
+
 ## Coverage limits
 
 The callback tests invoke FSKit directly. The live test supplies the task
-options and mutable buffer in process. There was no signed ExtensionKit
-installation, App Group sandbox validation, kernel-managed item receipt,
-Finder mount or independent OpenZFS compatibility test. The automated suite
-uses no physical SSDs as targets. Direct writes require all four
+options and mutable buffer in process. The signed service check above
+does not exercise the extension sandbox, a kernel-managed item receipt
+or a Finder mount. Independent OpenZFS compatibility remains untested.
+The automated suite uses no physical SSDs as targets. Direct writes require all four
 members. Three-member imports allow read-only access. The destructive
 failure and replacement tests cover file vdevs only.
 The SDK reports deprecated FSKit Operations protocols. The build retains

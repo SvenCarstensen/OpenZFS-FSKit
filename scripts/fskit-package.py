@@ -51,6 +51,13 @@ def bundle_ids(base):
     return {"host": base, "extension": f"{base}.fsext", "service": f"{base}.pool"}
 
 
+def valid_app_group(group, team_id):
+    prefix, _, name = group.partition(".")
+    if prefix == "group":
+        return re.fullmatch(BUNDLE_ID_PATTERN, group) is not None
+    return prefix == team_id and re.fullmatch(BUNDLE_ID_PATTERN, name) is not None
+
+
 def profile_contents(data, role):
     try:
         profile = plistlib.loads(command("/usr/bin/security", "cms", "-D",
@@ -80,7 +87,12 @@ def validate_profile(profile, role, bundle_id, options):
             <= datetime.datetime.now(datetime.timezone.utc)):
         raise PackageError(f"{role} profile has expired or has no expiration date")
     groups = entitlements.get(APP_GROUPS)
-    if not isinstance(groups, list) or options.app_group not in groups:
+    requested = (options.app_group,)
+    if options.app_group.startswith(f"{options.team_id}."):
+        requested += (f"{options.team_id}.*",)
+    if (not valid_app_group(options.app_group, options.team_id)
+            or not isinstance(groups, list)
+            or not any(identifier in groups for identifier in requested)):
         raise PackageError(f"{role} profile does not authorize the requested App Group")
     capability = {"host": FSKIT_MOUNT, "extension": FSKIT_MODULE}.get(role)
     if capability and entitlements.get(capability) is not True:
@@ -414,7 +426,7 @@ def parse_args():
     parser.add_argument("--brew-prefix", type=Path, help="override the local Homebrew prefix")
     parser.add_argument("--bundle-id", default=DEFAULT_BUNDLE_ID,
                         help="host bundle ID; extension and helper use .fsext and .pool")
-    parser.add_argument("--app-group", help="registered group.* App Group")
+    parser.add_argument("--app-group", help="concrete group.<name> or TEAMID.<reverse-DNS name>")
     parser.add_argument("--team-id", help="10-character Apple Developer Team ID")
     parser.add_argument("--identity", help="SHA-1 certificate fingerprint of the signing identity")
     for role in ROLES:
@@ -443,9 +455,9 @@ def parse_args():
         if not re.fullmatch(r"[a-fA-F0-9]{40}", options.identity):
             parser.error("--identity must be a 40-digit certificate fingerprint")
         options.identity = options.identity.upper()
-        if (not options.app_group.startswith("group.")
-                or not re.fullmatch(BUNDLE_ID_PATTERN, options.app_group)):
-            parser.error("--app-group must be a registered group.* identifier")
+        if not valid_app_group(options.app_group, options.team_id):
+            parser.error("--app-group must be a concrete group.<name> identifier or use "
+                         "the exact --team-id prefix followed by a reverse-DNS name")
     return options
 
 
